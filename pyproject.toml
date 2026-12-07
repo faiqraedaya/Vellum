@@ -1,6 +1,6 @@
 [project]
 name = "Vellum"
-version = "2.1.0"
+version = "3.0.0"
 description = "Mark up images and PDFs with scaled measurements, annotations and contours."
 readme = "README.md"
 requires-python = ">=3.13"

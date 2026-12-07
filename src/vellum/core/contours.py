@@ -13,6 +13,10 @@ from typing import List, Tuple
 # is drawn.
 
 # Number of segments per quarter circle when buffering (smoothness of arcs).
+# Each segment is a chord, so the drawn boundary lies inside the true one by
+# at most r (1 - cos(pi / (4 * 16))) = 0.120 % of the contour distance r
+# (6 cm at 50 m): slightly non-conservative, and well within the accuracy
+# of a scaled drawing. Straight runs of a polyline contour are exact.
 _QUAD_SEGS = 16
 
 # Stroke width used when a contour level doesn't define its own.
