@@ -620,11 +620,12 @@ class ScaleDistanceDialog(QDialog):
 
 
 class ScaleCoordsDialog(QDialog):
-    """Set the scale from the coordinates of two clicked points."""
+    """Calibrate from the coordinates of two clicked points: the first
+    becomes the origin, and the pair sets the scale and rotation."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Set scale from known coordinates")
+        self.setWindowTitle("Calibrate from known coordinates")
         self.setMinimumWidth(440)
 
         layout = ly.window_layout(self)
@@ -645,11 +646,17 @@ class ScaleCoordsDialog(QDialog):
         form.addRow(ly.field_label("Unit"), self.unit_edit)
         layout.addLayout(form)
 
-        layout.addWidget(_button_box("Set scale", self))
+        self._check = QCheckBox("Then click a third known point to check the calibration")
+        layout.addWidget(self._check)
+
+        layout.addWidget(_button_box("Calibrate", self))
 
     def values(self) -> Tuple[Tuple[float, float, float, float], str]:
         coords = tuple(self._spins[k].value() for k in ("X1", "Y1", "X2", "Y2"))
         return coords, self.unit_edit.text().strip() or "px"
+
+    def wants_check(self) -> bool:
+        return self._check.isChecked()
 
 
 _KIND_DISPLAY = {
@@ -732,11 +739,13 @@ class NameDialog(QDialog):
 
 
 class SetOriginDialog(QDialog):
-    """Ask the user what world coordinates a clicked point corresponds to."""
+    """Ask the user what world coordinates a clicked point corresponds to:
+    the origin, or a calibration check point."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, title: str = "Set origin coordinates",
+                 action: str = "Set origin"):
         super().__init__(parent)
-        self.setWindowTitle("Set origin coordinates")
+        self.setWindowTitle(title)
         self.setMinimumWidth(T.MIN_DIALOG_W)
 
         layout = ly.window_layout(self)
@@ -750,7 +759,7 @@ class SetOriginDialog(QDialog):
         form.addRow(ly.field_label("World Y"), ly.value_field(self._wy))
         layout.addLayout(form)
 
-        layout.addWidget(_button_box("Set origin", self))
+        layout.addWidget(_button_box(action, self))
 
     def values(self) -> tuple:
         return self._wx.value(), self._wy.value()

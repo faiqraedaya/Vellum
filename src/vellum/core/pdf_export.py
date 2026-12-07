@@ -42,7 +42,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import fitz
 
-from . import contours
+from . import calibration, contours
 from .fonts import FontResolver
 from .models import MARKUP_NAMES, DiagramObject, Point, ScaleInfo, callout_leader, is_svg
 from .pdf_import import PRIVATE_KEY, PageCoords, signature, strip_markups
@@ -99,6 +99,11 @@ class PageMarkup:
     origin_world: Tuple[float, float] = (0.0, 0.0)
     legend_title: str = "Legend"
     legend_visible: bool = True
+    # Anticlockwise angle from the page's x axis to the world x axis
+    # (calibration.img_to_world).
+    rotation_deg: float = 0.0
+    # A calibration check: {"image": [x, y], "world": [X, Y]}, or empty.
+    check_point: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -432,9 +437,9 @@ class _PageWriter:
         return (u.x0 + self.ax, self.by - u.y1, u.x1 + self.ax, self.by - u.y0)
 
     def world(self, x: float, y: float) -> Tuple[float, float]:
-        sf = self.m.scale.scale_factor
-        ox, oy = self.m.origin_world
-        return (x - self.m.origin.x) * sf + ox, -(y - self.m.origin.y) * sf + oy
+        m = self.m
+        return calibration.img_to_world((x, y), (m.origin.x, m.origin.y), m.origin_world,
+                                        m.scale.scale_factor, m.rotation_deg)
 
     # -- page-level --------------------------------------------------------
 
@@ -446,6 +451,8 @@ class _PageWriter:
             "scale_info": self.m.scale.to_dict(),
             "origin": self.m.origin.to_dict(),
             "origin_world": list(self.m.origin_world),
+            "rotation_deg": self.m.rotation_deg,
+            "check_point": self.m.check_point,
             "legend_title": self.m.legend_title,
             "legend_visible": self.m.legend_visible,
         }

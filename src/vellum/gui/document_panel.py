@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QScrollArea, QSizePolicy, QWidget
 
 from ..core import pages
+from ..core.measure import format_sig
 from . import layout as ly
 from .theme import Tokens as T
 
@@ -146,6 +147,15 @@ class DocumentPanel(QWidget):
             ("Resolution", f"{v.current_tab_dpi()} px/in"),
             ("Scale", f"1 px = {si.scale_factor:.6g} {si.unit}" if si.unit != "px"
              else "Not set"),
+        ]
+        if v.rotation_deg:
+            rows.append(("Grid rotation", f"{v.rotation_deg:.4f}° anticlockwise"))
+        check = v.check_point_error()
+        if check is not None:
+            err, pct = check
+            rows.append(("Check point", f"{format_sig(err)} {si.unit} off "
+                                        f"({format_sig(pct, 2)} %)"))
+        rows += [
             ("Markups", str(len(v.objects))),
         ]
         self._section(lay, "This page", rows)

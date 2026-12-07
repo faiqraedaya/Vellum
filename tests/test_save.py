@@ -4,6 +4,8 @@ Expected sizes are hand calculations: a page renders at `dpi` to
 width_pt * dpi / 72 pixels (PDF user space unit is 1/72 in, ISO 32000-1,
 8.3.2.3).
 """
+import json
+
 import fitz
 import pytest
 from PySide6.QtGui import QColor, QImage
@@ -171,3 +173,35 @@ def test_contour_ring_stacks_at_its_top_contour(tmp_path):
     saved.close()
     back = import_markups(fitz.open("pdf", path.read_bytes()), DPI)[0].objects
     assert [o.name for o in back] == ["C1", "L1", "C2"]
+
+
+def test_rotation_and_check_point_round_trip(tmp_path):
+    # A rotated calibration and its check point come back as saved, and the
+    # point's world coordinates in the private data use the rotation.
+    source = fitz.open(); source.new_page(width=300, height=200)
+    scale = ScaleInfo(40.0, 20.0, "m")
+    point = DiagramObject(kind="point", name="P", points=[[140, 100]])
+    markup = PageMarkup(0, [point], scale, Point(100, 100), (500.0, 800.0),
+                        rotation_deg=90.0,
+                        check_point={"image": [100.0, 70.0], "world": [485.0, 800.2]})
+    path = tmp_path / "rotated.pdf"
+    export_pdf(source.tobytes(), str(path), [markup], DPI, _style(), FontResolver())
+
+    imp = import_markups(fitz.open(str(path)), DPI)[0]
+    assert imp.rotation_deg == pytest.approx(90.0, abs=1e-12)
+    assert imp.origin_world == pytest.approx((500.0, 800.0), abs=1e-12)
+    assert imp.check_point == {"image": pytest.approx([100.0, 70.0], abs=1e-9),
+                               "world": pytest.approx([485.0, 800.2], abs=1e-12)}
+
+
+def test_page_data_without_rotation_loads_unrotated(tmp_path):
+    # Page data saved before rotation existed (format v1) has no
+    # rotation_deg or check_point keys.
+    doc = fitz.open(); page = doc.new_page(width=300, height=200)
+    data = {"version": 1, "dpi": DPI, "scale_info": ScaleInfo(100.0, 5.0, "m").to_dict(),
+            "origin": Point(10, 20).to_dict(), "origin_world": [1.0, 2.0]}
+    doc.xref_set_key(page.xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(data)))
+    imp = import_markups(doc, DPI)[0]
+    assert imp.scale.unit == "m"
+    assert imp.rotation_deg == 0.0
+    assert imp.check_point == {}

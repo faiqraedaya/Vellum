@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtSvg import QSvgRenderer
 
 from ..core.constants import Tool
-from ..core import contours, measure, page_labels, pages, snap
+from ..core import calibration, contours, measure, page_labels, pages, snap
 from .dialogs import (
     ContourLevelsDialog, LegendTitleDialog, NameDialog,
     ScaleCoordsDialog, ScaleDistanceDialog, SetOriginDialog, TextBoxDialog,
@@ -274,6 +274,11 @@ class PageState:
     origin: Point = field(default_factory=lambda: Point(0.0, 0.0))
     origin_world: Tuple[float, float] = (0.0, 0.0)
     scale_info: ScaleInfo = field(default_factory=lambda: ScaleInfo(1.0, 1.0, "px"))
+    # Anticlockwise angle from the page's x axis to the world x axis.
+    rotation_deg: float = 0.0
+    # The last calibration check: {"image": [x, y], "world": [X, Y]}, or {}.
+    # Cleared whenever the calibration changes, since it no longer applies.
+    check_point: dict = field(default_factory=dict)
 
     temp: List[Point] = field(default_factory=list)
     objects: List[DiagramObject] = field(default_factory=list)
@@ -416,6 +421,10 @@ class ImageViewer(QWidget):
         # Arrow-key nudge burst tracking
         self._nudge_burst_active = False
 
+        # True after calibrating with a check requested: the next click on
+        # the page is the check point.
+        self._check_pending = False
+
         # Grid and snapping (shared by every tab, like the view toggles)
         self._grid_visible = False
         self._snap_to_grid = False
@@ -552,6 +561,31 @@ class ImageViewer(QWidget):
     def _origin_world(self, val):
         if self._page is not None:
             self._page.origin_world = val
+
+    @property
+    def rotation_deg(self) -> float:
+        return self._page.rotation_deg if self._page else 0.0
+    @rotation_deg.setter
+    def rotation_deg(self, val):
+        if self._page is not None:
+            self._page.rotation_deg = val
+
+    @property
+    def check_point(self) -> dict:
+        return self._page.check_point if self._page else {}
+    @check_point.setter
+    def check_point(self, val):
+        if self._page is not None:
+            self._page.check_point = val
+
+    def check_point_error(self) -> Optional[Tuple[float, float]]:
+        """(distance, percent of the calibration baseline) by which the
+        page's check point misses its known coordinates, or None."""
+        cp = self.check_point
+        if not cp:
+            return None
+        predicted = self.img_to_world(QPointF(*cp["image"]))
+        return calibration.check_error(predicted, cp["world"], self.scale_info.real_distance)
 
     @property
     def scale_info(self) -> ScaleInfo:
@@ -755,6 +789,7 @@ class ImageViewer(QWidget):
         self._box_sel_start = None
         self._box_sel_base = set()
         self._nudge_burst_active = False
+        self._check_pending = False
 
     def _on_tab_bar_current_changed(self, idx: int):
         if self._suppress_tab_signal:
@@ -968,19 +1003,17 @@ class ImageViewer(QWidget):
         )
 
     def img_to_world(self, img_pt: QPointF) -> Tuple[float, float]:
-        sf = self.scale_info.scale_factor
-        ox, oy = self._origin_world
-        return (img_pt.x() - self.origin.x) * sf + ox, -(img_pt.y() - self.origin.y) * sf + oy
+        return calibration.img_to_world(
+            (img_pt.x(), img_pt.y()), (self.origin.x, self.origin.y), self._origin_world,
+            self.scale_info.scale_factor, self.rotation_deg)
 
     def _world_to_img(self, wx: float, wy: float) -> QPointF:
         sf = self.scale_info.scale_factor
         if sf == 0:
             return QPointF(self.origin.x, self.origin.y)
-        ox, oy = self._origin_world
-        return QPointF(
-            (wx - ox) / sf + self.origin.x,
-            -(wy - oy) / sf + self.origin.y,
-        )
+        return QPointF(*calibration.world_to_img(
+            (wx, wy), (self.origin.x, self.origin.y), self._origin_world, sf,
+            self.rotation_deg))
 
     # ------------------------------------------------------------------
     # File loading
@@ -1052,6 +1085,8 @@ class ImageViewer(QWidget):
         if imp.origin is not None:
             ps.origin = imp.origin
         ps.origin_world = imp.origin_world
+        ps.rotation_deg = imp.rotation_deg
+        ps.check_point = imp.check_point
         ps.legend_title = imp.legend_title
         ps.legend_visible = imp.legend_visible
         for obj in ps.objects:
@@ -2170,6 +2205,7 @@ class ImageViewer(QWidget):
         self._box_sel_start   = None
         self._box_sel_base    = set()
         self.current_tool = tool
+        self._check_pending = False
         self._temp.clear()
         self._snap_hit = None
         self._update_cursor_for_pos()
@@ -2677,8 +2713,12 @@ class ImageViewer(QWidget):
                 self._push_undo()
                 self.origin = img_pt
                 self._origin_world = (wx, wy)
+                self.check_point = {}
                 self.origin_set.emit(img_pt)
                 self.update()
+
+        elif tool == Tool.SET_SCALE_COORDS and self._check_pending:
+            self._finish_check_point(img_pt)
 
         elif tool in (Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS):
             self._temp.append(img_pt)
@@ -3381,6 +3421,7 @@ class ImageViewer(QWidget):
                 real_dist, unit = dlg.values()
                 self._push_undo()
                 self.scale_info = ScaleInfo(pixel_dist, real_dist, unit)
+                self.check_point = {}
                 self._recalculate_all()
                 self.scale_set.emit(self.scale_info)
                 self.objects_changed.emit()
@@ -3389,14 +3430,51 @@ class ImageViewer(QWidget):
             dlg = ScaleCoordsDialog(self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 (x1, y1, x2, y2), unit = dlg.values()
-                real_dist = math.hypot(x2 - x1, y2 - y1)
+                p1, p2 = self._temp[0], self._temp[1]
+                try:
+                    pixel_dist, real_dist, rotation = calibration.from_two_points(
+                        (p1.x, p1.y), (p2.x, p2.y), (x1, y1), (x2, y2))
+                except ValueError as e:
+                    QMessageBox.warning(self, "Calibrate", str(e))
+                    self._temp.clear()
+                    self.update()
+                    return
                 self._push_undo()
                 self.scale_info = ScaleInfo(pixel_dist, real_dist, unit)
+                self.origin = Point(p1.x, p1.y)
+                self._origin_world = (x1, y1)
+                self.rotation_deg = rotation
+                self.check_point = {}
                 self._recalculate_all()
                 self.scale_set.emit(self.scale_info)
+                self.origin_set.emit(self.origin)
                 self.objects_changed.emit()
+                if dlg.wants_check():
+                    self._check_pending = True
+                    self.window().set_status(
+                        "Calibrated. Click a third point of known coordinates to check it.")
 
         self._temp.clear()
+        self.update()
+
+    def _finish_check_point(self, img_pt: Point):
+        """Record a check point against the page's calibration and report
+        how far its known coordinates are from where the calibration puts it."""
+        self._check_pending = False
+        dlg = SetOriginDialog(self, "Check point coordinates", "Check")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._push_undo()
+        self.check_point = {"image": [img_pt.x, img_pt.y], "world": list(dlg.values())}
+        err, pct = self.check_point_error()
+        unit = self.scale_info.unit
+        self.scale_set.emit(self.scale_info)
+        QMessageBox.information(
+            self, "Calibration check",
+            f"The check point is {measure.format_sig(err)} {unit} from its known "
+            f"coordinates: {measure.format_sig(pct, 2)} % of the "
+            f"{measure.format_sig(self.scale_info.real_distance)} {unit} "
+            "between the calibration points.")
         self.update()
 
     def _default_object_name(self, kind: str) -> str:
@@ -3629,6 +3707,8 @@ class ImageViewer(QWidget):
         return {
             "origin":       (self.origin.x, self.origin.y),
             "origin_world": self._origin_world,
+            "rotation_deg": self.rotation_deg,
+            "check_point":  deepcopy(self.check_point),
             "scale_info":   (self.scale_info.pixel_distance,
                              self.scale_info.real_distance,
                              self.scale_info.unit),
@@ -3650,6 +3730,8 @@ class ImageViewer(QWidget):
     def _restore(self, snap: dict):
         self.origin        = Point(*snap["origin"])
         self._origin_world = snap.get("origin_world", (0.0, 0.0))
+        self.rotation_deg  = snap.get("rotation_deg", 0.0)
+        self.check_point   = snap.get("check_point", {})
         self.scale_info    = ScaleInfo(*snap["scale_info"])
         self.objects       = [DiagramObject.from_dict(d) for d in snap["objects"]]
         self.legend_title  = snap.get("legend_title", "Legend")
@@ -3680,7 +3762,7 @@ class ImageViewer(QWidget):
         worth preserving (i.e. it differs from a pristine page)."""
         if ps.objects:
             return True
-        if ps.origin_world != (0.0, 0.0):
+        if ps.origin_world != (0.0, 0.0) or ps.rotation_deg != 0.0 or ps.check_point:
             return True
         if ps.origin.x != 0.0 or ps.origin.y != 0.0:
             return True
@@ -3729,6 +3811,8 @@ class ImageViewer(QWidget):
             "scale_info":     ps.scale_info.to_dict(),
             "origin":         ps.origin.to_dict(),
             "origin_world":   list(ps.origin_world),
+            "rotation_deg":   ps.rotation_deg,
+            "check_point":    ps.check_point,
             "objects":        [o.to_dict() for o in ps.objects],
             "legend_title":   ps.legend_title,
             "legend_visible": ps.legend_visible,
@@ -3743,7 +3827,8 @@ class ImageViewer(QWidget):
             return []
         return [
             PageMarkup(idx, list(ps.objects), ps.scale_info, ps.origin,
-                       tuple(ps.origin_world), ps.legend_title, ps.legend_visible)
+                       tuple(ps.origin_world), ps.legend_title, ps.legend_visible,
+                       ps.rotation_deg, ps.check_point)
             for idx, ps in sorted(tab.pages.items())
             if self._page_state_has_data(ps)
         ]

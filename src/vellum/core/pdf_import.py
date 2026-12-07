@@ -73,6 +73,8 @@ class PageImport:
     origin_world: Tuple[float, float] = (0.0, 0.0)
     legend_title: str = "Legend"
     legend_visible: bool = True
+    rotation_deg: float = 0.0
+    check_point: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -690,6 +692,13 @@ def import_markups(doc: fitz.Document, dpi: float) -> Dict[int, PageImport]:
                 out.origin = Point(o.x * scale_px, o.y * scale_px, o.label)
                 ow = page_data.get("origin_world", [0.0, 0.0])
                 out.origin_world = (float(ow[0]), float(ow[1]))
+                out.rotation_deg = float(page_data.get("rotation_deg", 0.0))
+                cp = page_data.get("check_point") or {}
+                if cp:
+                    out.check_point = {
+                        "image": [float(cp["image"][0]) * scale_px, float(cp["image"][1]) * scale_px],
+                        "world": [float(cp["world"][0]), float(cp["world"][1])],
+                    }
                 out.legend_title = page_data.get("legend_title", "Legend")
                 out.legend_visible = bool(page_data.get("legend_visible", True))
             except (KeyError, TypeError, ValueError):
