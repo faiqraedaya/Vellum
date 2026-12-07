@@ -3333,32 +3333,32 @@ class ImageViewer(QWidget):
             self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, 1.0):.1f} px")
 
         elif tool == Tool.ADD_LINE:
-            self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, sf):.4g} {unit}")
+            self.live_measure.emit(f"Dist: {measure.format_sig(measure.polyline_length(last_seg, sf))} {unit}")
 
         elif tool == Tool.ADD_ANGLE:
             if len(self._temp) == 2:
                 self.live_measure.emit(f"Angle: {measure.angle_deg(*pts):.2f}°")
             else:
-                self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, sf):.4g} {unit}")
+                self.live_measure.emit(f"Dist: {measure.format_sig(measure.polyline_length(last_seg, sf))} {unit}")
 
         elif tool == Tool.ADD_POLYGON:
             if len(self._temp) >= 2:
                 area, perim = measure.polygon_area_perimeter(pts, sf)
                 self.live_measure.emit(
-                    f"Area: {area:.4g} {unit}²  ·  "
-                    f"Perimeter: {perim:.4g} {unit}"
+                    f"Area: {measure.format_sig(area)} {unit}²  ·  "
+                    f"Perimeter: {measure.format_sig(perim)} {unit}"
                 )
             else:
-                self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, sf):.4g} {unit}")
+                self.live_measure.emit(f"Dist: {measure.format_sig(measure.polyline_length(last_seg, sf))} {unit}")
 
         elif tool == Tool.ADD_POLYLINE:
-            self.live_measure.emit(f"Length: {measure.polyline_length(pts, sf):.4g} {unit}")
+            self.live_measure.emit(f"Length: {measure.format_sig(measure.polyline_length(pts, sf))} {unit}")
 
         elif tool == Tool.ADD_ELLIPSE:
             m = measure.ellipse_measures(pts[-2], pts[-1], sf)
             self.live_measure.emit(
-                f"Circumference: {m['circumference']:.4g} {unit}  ·  "
-                f"Area: {m['area']:.4g} {unit}²"
+                f"Circumference: {measure.format_sig(m['circumference'])} {unit}  ·  "
+                f"Area: {measure.format_sig(m['area'])} {unit}²"
             )
 
     # ------------------------------------------------------------------

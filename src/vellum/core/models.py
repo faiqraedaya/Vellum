@@ -3,6 +3,8 @@ import uuid
 from datetime import datetime
 from dataclasses import dataclass, field
 
+from .measure import format_sig
+
 
 @dataclass
 class Point:
@@ -212,24 +214,24 @@ class DiagramObject:
         u = self.unit
         m = self.measures or {}
         if self.kind in ("distance", "polyline"):
-            return [("Length", f"{m.get('length', self.value):.4g} {u}")]
+            return [("Length", f"{format_sig(m.get('length', self.value))} {u}")]
         if self.kind == "angle":
             return [("Angle", f"{m.get('angle', self.value):.2f}°")]
         if self.kind == "polygon":
-            out = [("Area", f"{m.get('area', self.value):.4g} {u}²")]
+            out = [("Area", f"{format_sig(m.get('area', self.value))} {u}²")]
             if "perimeter" in m:
-                out.append(("Perimeter", f"{m['perimeter']:.4g} {u}"))
+                out.append(("Perimeter", f"{format_sig(m['perimeter'])} {u}"))
             return out
         if self.kind == "ellipse":
-            out = [("Circumference", f"{m.get('circumference', self.value):.4g} {u}")]
+            out = [("Circumference", f"{format_sig(m.get('circumference', self.value))} {u}")]
             dmaj, dmin = m.get("diameter_major"), m.get("diameter_minor")
             if dmaj is not None and dmin is not None:
                 if abs(dmaj - dmin) < 1e-9:
-                    out.append(("Diameter", f"{dmaj:.4g} {u}"))
+                    out.append(("Diameter", f"{format_sig(dmaj)} {u}"))
                 else:
-                    out.append(("Diameter", f"{dmaj:.4g} × {dmin:.4g} {u}"))
+                    out.append(("Diameter", f"{format_sig(dmaj)} × {format_sig(dmin)} {u}"))
             if "area" in m:
-                out.append(("Area", f"{m['area']:.4g} {u}²"))
+                out.append(("Area", f"{format_sig(m['area'])} {u}²"))
             return out
         return []
 

@@ -9,9 +9,10 @@ import math
 import pytest
 
 from vellum.core.measure import (
-    angle_deg, ellipse_circumference, ellipse_measures, polygon_area_perimeter,
-    polyline_length,
+    angle_deg, ellipse_circumference, ellipse_measures, format_sig,
+    polygon_area_perimeter, polyline_length,
 )
+from vellum.core.models import DiagramObject
 
 
 def _exact_ellipse_circumference(a: float, b: float, n: int = 20000) -> float:
@@ -108,3 +109,25 @@ def test_ellipse_measures_from_box():
     assert m["area"] == pytest.approx(math.pi * 5 * 2.5, rel=1e-15)
     assert m["circumference"] == pytest.approx(
         _exact_ellipse_circumference(5.0, 2.5), rel=1e-8)
+
+
+@pytest.mark.parametrize("value, expected", [
+    (12345.6, "12,350"),          # was "1.235e+04" with the "g" format
+    (1234567.0, "1,235,000"),
+    (1234.5678, "1,235"),
+    (123.456, "123.5"),
+    (1.5, "1.5"),                 # trailing zeros dropped
+    (2.0, "2"),
+    (0.00012346, "0.0001235"),    # small values stay plain
+    (9999.6, "10,000"),           # rounding carries into a new digit
+    (-0.98765, "-0.9877"),
+    (0.0, "0"),
+])
+def test_format_sig(value, expected):
+    assert format_sig(value) == expected
+
+
+def test_label_never_scientific():
+    obj = DiagramObject(kind="polygon", unit="m",
+                        measures={"area": 123456.0, "perimeter": 1500.0})
+    assert obj.measurements() == [("Area", "123,500 m²"), ("Perimeter", "1,500 m")]

@@ -12,6 +12,28 @@ from typing import Sequence, Tuple
 XY = Sequence[float]
 
 
+# Significant figures shown in labels; exports keep full precision.
+LABEL_SIG_FIGS = 4
+
+
+def format_sig(value: float, sig: int = LABEL_SIG_FIGS) -> str:
+    """`value` rounded to `sig` significant figures in plain notation with
+    thousands separators, never scientific: 12345.6 -> "12,350",
+    0.00012346 -> "0.0001235". Trailing zeros after the point are dropped,
+    as the earlier "g" format did."""
+    if value == 0 or not math.isfinite(value):
+        return f"{value:g}"
+    decimals = sig - 1 - math.floor(math.log10(abs(value)))
+    rounded = round(value, decimals)
+    # Rounding can carry into a new digit (9999.6 -> 10,000), which needs
+    # one decimal fewer; recompute from the rounded value.
+    decimals = sig - 1 - math.floor(math.log10(abs(rounded)))
+    rounded = round(rounded, decimals)
+    if decimals <= 0:
+        return f"{rounded:,.0f}"
+    return f"{rounded:,.{decimals}f}".rstrip("0").rstrip(".")
+
+
 def polyline_length(points: Sequence[XY], scale_factor: float) -> float:
     """Total length of the open path through `points`, in world units. A
     line is a two-point path."""
