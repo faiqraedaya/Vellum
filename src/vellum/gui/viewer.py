@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtSvg import QSvgRenderer
 
 from ..core.constants import Tool
-from ..core import contours, page_labels, pages, snap
+from ..core import contours, measure, page_labels, pages, snap
 from .dialogs import (
     ContourLevelsDialog, LegendTitleDialog, NameDialog,
     ScaleCoordsDialog, ScaleDistanceDialog, SetOriginDialog, TextBoxDialog,
@@ -183,14 +183,6 @@ def _picture_size(pic) -> Optional[Tuple[float, float]]:
     else:
         w, h = pic.width(), pic.height()
     return (w, h) if w > 0 and h > 0 else None
-
-
-def _ellipse_circumference(a: float, b: float) -> float:
-    """Ramanujan's approximation of an ellipse circumference (semi-axes a, b)."""
-    if a <= 0 and b <= 0:
-        return 0.0
-    h = ((a - b) ** 2) / ((a + b) ** 2) if (a + b) else 0.0
-    return math.pi * (a + b) * (1 + (3 * h) / (10 + math.sqrt(4 - 3 * h)))
 
 
 def _circle_through(a, b, c) -> Optional[Tuple[float, float, float]]:
@@ -3287,50 +3279,29 @@ class ImageViewer(QWidget):
 
     def _recalculate_object(self, obj: DiagramObject, scale_info: Optional[ScaleInfo] = None):
         si = scale_info if scale_info is not None else self.scale_info
-        pts = [Point(x, y) for x, y in obj.points]
+        pts = obj.points
         sf  = si.scale_factor
         unit = si.unit
-        if obj.kind == "distance" and len(pts) == 2:
-            length = pts[0].distance_to(pts[1]) * sf
-            obj.value = length
-            obj.unit = unit
-            obj.measures = {"length": length}
-        elif obj.kind == "polyline" and len(pts) >= 2:
-            length = sum(pts[i].distance_to(pts[i + 1]) for i in range(len(pts) - 1)) * sf
+        if ((obj.kind == "distance" and len(pts) == 2)
+                or (obj.kind == "polyline" and len(pts) >= 2)):
+            length = measure.polyline_length(pts, sf)
             obj.value = length
             obj.unit = unit
             obj.measures = {"length": length}
         elif obj.kind == "angle" and len(pts) == 3:
-            p1, v, p2 = pts
-            v1x, v1y = p1.x - v.x, p1.y - v.y
-            v2x, v2y = p2.x - v.x, p2.y - v.y
-            dot = v1x * v2x + v1y * v2y
-            mag = math.hypot(v1x, v1y) * math.hypot(v2x, v2y)
-            angle = math.degrees(math.acos(max(-1.0, min(1.0, dot / mag)))) if mag > 0 else 0.0
+            angle = measure.angle_deg(*pts)
             obj.value = angle
             obj.unit = "°"
             obj.measures = {"angle": angle}
         elif obj.kind == "polygon" and len(pts) >= 3:
-            n = len(pts)
-            shoelace = sum(pts[i].x * pts[(i+1)%n].y - pts[(i+1)%n].x * pts[i].y
-                           for i in range(n))
-            area = abs(shoelace) / 2.0 * (sf ** 2)
-            perimeter = sum(pts[i].distance_to(pts[(i+1)%n]) for i in range(n)) * sf
+            area, perimeter = measure.polygon_area_perimeter(pts, sf)
             obj.value = area
             obj.unit = unit
             obj.measures = {"area": area, "perimeter": perimeter}
         elif obj.kind == "ellipse" and len(pts) == 2:
-            a = abs(pts[0].x - pts[1].x) / 2.0 * sf
-            b = abs(pts[0].y - pts[1].y) / 2.0 * sf
-            circ = _ellipse_circumference(a, b)
-            obj.value = circ
+            obj.measures = measure.ellipse_measures(pts[0], pts[1], sf)
+            obj.value = obj.measures["circumference"]
             obj.unit = unit
-            obj.measures = {
-                "circumference": circ,
-                "diameter_major": 2.0 * max(a, b),
-                "diameter_minor": 2.0 * min(a, b),
-                "area": math.pi * a * b,
-            }
 
     def _recalculate_all(self):
         for obj in self.objects:
@@ -3351,62 +3322,43 @@ class ImageViewer(QWidget):
             return
 
         tool = self.current_tool
-        last = self._temp[-1]
         cur  = self._apply_snap(self._mouse_img)
         sf   = self.scale_info.scale_factor
         unit = self.scale_info.unit
+        # The placed points plus the one under the cursor.
+        pts = [(p.x, p.y) for p in self._temp] + [(cur.x(), cur.y())]
+        last_seg = pts[-2:]
 
         if tool in (Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS):
-            d_px = math.hypot(cur.x() - last.x, cur.y() - last.y)
-            self.live_measure.emit(f"Dist: {d_px:.1f} px")
+            self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, 1.0):.1f} px")
 
         elif tool == Tool.ADD_LINE:
-            d_px = math.hypot(cur.x() - last.x, cur.y() - last.y)
-            self.live_measure.emit(f"Dist: {d_px * sf:.4g} {unit}")
+            self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, sf):.4g} {unit}")
 
         elif tool == Tool.ADD_ANGLE:
             if len(self._temp) == 2:
-                p1, vertex = self._temp[0], self._temp[1]
-                v1x, v1y = p1.x - vertex.x, p1.y - vertex.y
-                v2x, v2y = cur.x() - vertex.x, cur.y() - vertex.y
-                dot = v1x * v2x + v1y * v2y
-                mag = math.hypot(v1x, v1y) * math.hypot(v2x, v2y)
-                angle = math.degrees(math.acos(max(-1.0, min(1.0, dot / mag)))) if mag > 0 else 0.0
-                self.live_measure.emit(f"Angle: {angle:.2f}°")
+                self.live_measure.emit(f"Angle: {measure.angle_deg(*pts):.2f}°")
             else:
-                d_px = math.hypot(cur.x() - last.x, cur.y() - last.y)
-                self.live_measure.emit(f"Dist: {d_px * sf:.4g} {unit}")
+                self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, sf):.4g} {unit}")
 
         elif tool == Tool.ADD_POLYGON:
             if len(self._temp) >= 2:
-                pts = [[p.x, p.y] for p in self._temp] + [[cur.x(), cur.y()]]
-                n = len(pts)
-                shoelace = sum(pts[i][0] * pts[(i+1)%n][1] - pts[(i+1)%n][0] * pts[i][1]
-                               for i in range(n))
-                perim = sum(math.hypot(pts[(i+1)%n][0] - pts[i][0],
-                                       pts[(i+1)%n][1] - pts[i][1]) for i in range(n)) * sf
+                area, perim = measure.polygon_area_perimeter(pts, sf)
                 self.live_measure.emit(
-                    f"Area: {abs(shoelace)/2.0 * (sf**2):.4g} {unit}²  ·  "
+                    f"Area: {area:.4g} {unit}²  ·  "
                     f"Perimeter: {perim:.4g} {unit}"
                 )
             else:
-                d_px = math.hypot(cur.x() - last.x, cur.y() - last.y)
-                self.live_measure.emit(f"Dist: {d_px * sf:.4g} {unit}")
+                self.live_measure.emit(f"Dist: {measure.polyline_length(last_seg, sf):.4g} {unit}")
 
         elif tool == Tool.ADD_POLYLINE:
-            all_pts = [[p.x, p.y] for p in self._temp] + [[cur.x(), cur.y()]]
-            total = sum(
-                math.hypot(all_pts[i+1][0] - all_pts[i][0], all_pts[i+1][1] - all_pts[i][1])
-                for i in range(len(all_pts) - 1)
-            )
-            self.live_measure.emit(f"Length: {total * sf:.4g} {unit}")
+            self.live_measure.emit(f"Length: {measure.polyline_length(pts, sf):.4g} {unit}")
 
         elif tool == Tool.ADD_ELLIPSE:
-            a = abs(cur.x() - last.x) / 2.0 * sf
-            b = abs(cur.y() - last.y) / 2.0 * sf
+            m = measure.ellipse_measures(pts[-2], pts[-1], sf)
             self.live_measure.emit(
-                f"Circumference: {_ellipse_circumference(a, b):.4g} {unit}  ·  "
-                f"Area: {math.pi * a * b:.4g} {unit}²"
+                f"Circumference: {m['circumference']:.4g} {unit}  ·  "
+                f"Area: {m['area']:.4g} {unit}²"
             )
 
     # ------------------------------------------------------------------
