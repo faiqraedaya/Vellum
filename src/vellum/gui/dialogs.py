@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QSpinBox, QTableWidgetItem, QWidget,
 )
 
+from ..core import data_export
 from ..core.models import DiagramObject, MEASURABLE_KINDS
 from ..core.snap import MM_PER_INCH
 from . import layout as ly
@@ -1251,21 +1252,20 @@ class TextBoxDialog(QDialog):
 class ExportDialog(QDialog):
     """Preview every object as a row, then write it out or copy it."""
 
-    _FIELDNAMES = ["type", "name", "value", "unit", "measurements", "timestamp",
-                   "levels", "world_points", "image_points"]
+    _FIELDNAMES = data_export.FIELDNAMES
     # Column headings for the preview. The exported field names themselves are
     # data and keep their own casing - sentence-casing them would change the
     # file the user gets.
-    _HEADERS = ["Type", "Name", "Value", "Unit", "Measurements", "Timestamp",
-                "Levels", "World points", "Image points"]
-    _NUMERIC = (2,)
+    _HEADERS = [f.replace("_", " ").capitalize() for f in _FIELDNAMES]
+    _NUMERIC = tuple(i for i, f in enumerate(_FIELDNAMES)
+                     if f == "value" or f in data_export.MEASURE_FIELDS)
 
-    def __init__(self, objects: List[DiagramObject], to_world=None, parent=None):
+    def __init__(self, rows: List[dict], parent=None):
+        """`rows` from core.data_export.rows."""
         super().__init__(parent)
         self.setWindowTitle("Export data")
         self.setMinimumSize(880, 520)
-        self._to_world = to_world or (lambda x, y: (x, y))
-        self._rows = [self._obj_to_row(o) for o in objects]
+        self._rows = rows
 
         layout = ly.window_layout(self)
 
@@ -1299,28 +1299,6 @@ class ExportDialog(QDialog):
             btn.setEnabled(has_rows)
             if not has_rows:
                 btn.setToolTip("Nothing to export")
-
-    def _obj_to_row(self, obj: DiagramObject) -> dict:
-        img_str = "; ".join(f"({x:.4f},{y:.4f})" for x, y in obj.points)
-        world_str = "; ".join(
-            "({:.4f},{:.4f})".format(*self._to_world(x, y)) for x, y in obj.points
-        )
-        levels_str = "; ".join(
-            f"{lv.get('reference','')}@{lv.get('distance',0)}{lv.get('color','')}"
-            for lv in obj.levels
-        )
-        has_value = obj.kind not in ("point", "polyline_contour", "point_contour")
-        return {
-            "type":         obj.kind,
-            "name":         obj.name,
-            "value":        obj.value if has_value else "",
-            "unit":         obj.unit  if has_value else "",
-            "measurements": obj._measure_inline() if has_value else "",
-            "timestamp":    obj.timestamp,
-            "levels":       levels_str,
-            "world_points": world_str,
-            "image_points": img_str,
-        }
 
     def _export_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export CSV", "",

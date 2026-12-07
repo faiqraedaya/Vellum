@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QSizePolicy, QStackedWidget, QToolBar, QWidget,
 )
 
-from ..core import page_labels, pages
+from ..core import data_export, page_labels, pages
 from ..core.constants import Tool, TOOL_GROUPS, TOOL_HELP, TOOL_LABELS, TOOL_SHORTCUTS
 from . import icons
 from . import layout as ly
@@ -1123,8 +1123,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def show_export(self):
-        to_world = lambda x, y: self.viewer.img_to_world(QPointF(x, y))
-        ExportDialog(self.viewer.objects, to_world, self).exec()
+        v = self.viewer
+        labels = v.page_labels()
+        page = v.current_page
+        path = v.current_tab_file_path()
+        rows = data_export.rows(
+            v.objects,
+            document=os.path.basename(path) if path else v.current_tab_label(),
+            page=labels[page] if page < len(labels) else str(page + 1),
+            scale=v.scale_info,
+            origin_image=(v.origin.x, v.origin.y),
+            origin_world=v._origin_world,
+            rotation_deg=v.rotation_deg,
+            check=v.check_point_error(),
+            to_world=lambda x, y: v.img_to_world(QPointF(x, y)))
+        ExportDialog(rows, self).exec()
 
     def export_view_image(self):
         if self.viewer.current_tab_index < 0:
