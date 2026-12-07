@@ -45,10 +45,9 @@ import fitz
 from . import calibration, contours
 from .fonts import FontResolver
 from .models import MARKUP_NAMES, DiagramObject, Point, ScaleInfo, callout_leader, is_svg
-from .pdf_import import PRIVATE_KEY, PageCoords, signature, strip_markups
+from .pdf_import import FORMAT_VERSION, PRIVATE_KEY, PageCoords, signature, strip_markups
 
 VIEWPORT_NAME = "Vellum"
-FORMAT_VERSION = 1
 
 # Qt dash patterns, in units of the pen width.
 _DASHES = {

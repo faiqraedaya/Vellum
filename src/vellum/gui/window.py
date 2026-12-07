@@ -895,7 +895,12 @@ class MainWindow(QMainWindow):
         the end if none is selected."""
         at = rows[-1] + 1 if rows else self.viewer.pdf_page_count
         n = len(src)
-        self.viewer.insert_pages(src, at)
+        try:
+            self.viewer.insert_pages(src, at)
+        except ValueError as e:      # data from a newer Vellum
+            src.close()
+            QMessageBox.warning(self, verb, str(e))
+            return
         src.close()
         where = f"after page {at}" if at else "at the start"
         self.set_status(f"{verb} {n} page{'s' if n != 1 else ''} {where}")

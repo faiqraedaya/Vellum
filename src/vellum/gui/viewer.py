@@ -4,7 +4,6 @@ import os
 from copy import deepcopy
 from pathlib import Path
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
@@ -26,7 +25,7 @@ from .dialogs import (
     ScaleCoordsDialog, ScaleDistanceDialog, SetOriginDialog, TextBoxDialog,
     textbox_fields,
 )
-from ..core.models import DiagramObject, Point, ScaleInfo, callout_leader, is_svg
+from ..core.models import DiagramObject, Point, ScaleInfo, callout_leader, is_svg, now_stamp
 from ..core.pdf_export import ExportStyle, PageMarkup, arc_points, arrowhead
 from ..core.pdf_import import PageImport, import_markups
 from . import icons
@@ -1057,12 +1056,18 @@ class ImageViewer(QWidget):
         tab.pdf_dpi = dpi
         tab.pdf_doc = doc
         tab.suggested_path = suggested_path
-        self._import_markups()
+        try:
+            clashes = self._import_markups()
+        except ValueError:
+            # NewerFormatError: the caller reports it; no half-open tab.
+            self.close_tab(idx)
+            raise
         if not self._render_pdf_page():
             self.close_tab(idx)
             return -1
         self.fit_to_window()
         self.refresh_tab_label(idx)
+        self._warn_style_clashes(clashes)
         return idx
 
     def _import_markups(self):
@@ -1074,7 +1079,30 @@ class ImageViewer(QWidget):
         tab.pages.clear()
         for idx, imp in import_markups(tab.pdf_doc, tab.pdf_dpi).items():
             self._apply_import(tab.page(idx), imp)
+        clashes = self._unify_contour_styles()
         tab.baseline = self._pages_dict(tab)
+        return clashes
+
+    def _unify_contour_styles(self, first=(), last=()) -> List[str]:
+        """Give contour levels that share a reference one colour and width
+        across every page of the active document (see
+        contours.unify_styles). Objects in `first` set the style (an edit);
+        objects in `last` take the existing one (a new or pasted contour).
+        Returns the references whose styles clashed."""
+        tab = self._active
+        if tab is None:
+            return []
+        ends = {id(o) for o in (*first, *last)}
+        rest = [o for ps in tab.pages.values() for o in ps.objects if id(o) not in ends]
+        return contours.unify_styles([*first, *rest, *last])
+
+    def _warn_style_clashes(self, clashes: List[str]) -> None:
+        if clashes:
+            QMessageBox.warning(
+                self, "Contour colours",
+                "Contours with the same reference had different colours or widths. "
+                "Each reference now uses the first style found in the document:\n\n"
+                + "\n".join(clashes))
 
     def _apply_import(self, ps: PageState, imp: PageImport):
         """Give page `ps` the objects, scale, origin and legend a page's
@@ -1237,8 +1265,11 @@ class ImageViewer(QWidget):
         tab.snap_content = shifted(tab.snap_content)
         for i, imp in imported.items():
             self._apply_import(tab.page(at + i), imp)
+        clashes = self._unify_contour_styles(
+            last=[o for i, imp in imported.items() for o in imp.objects])
         tab.pdf_page_index = at
         self._after_pages_changed()
+        self._warn_style_clashes(clashes)
 
     def set_page_label(self, index: int, label: Optional[str]):
         """Label page `index` of the active document `label`; None to
@@ -2578,10 +2609,11 @@ class ImageViewer(QWidget):
             new_obj = deepcopy(obj)
             new_obj.points = [[x + off_x, y + off_y] for x, y in new_obj.points]
             new_obj.name = self._copy_name(new_obj.name)
-            new_obj.timestamp = datetime.now().strftime("%H:%M:%S")
+            new_obj.timestamp = now_stamp()
             new_obj.renew_uid()
             self.objects.append(new_obj)
 
+        self._unify_contour_styles(last=self.objects[base:])
         self._selection = set(range(base, len(self.objects)))
         self.selection_changed.emit(sorted(self._selection))
         self.objects_changed.emit()
@@ -2604,7 +2636,7 @@ class ImageViewer(QWidget):
         for obj in sources:
             new_obj = deepcopy(obj)
             new_obj.name = self._copy_name(new_obj.name)
-            new_obj.timestamp = datetime.now().strftime("%H:%M:%S")
+            new_obj.timestamp = now_stamp()
             new_obj.renew_uid()
             self.objects.append(new_obj)
 
@@ -3013,6 +3045,8 @@ class ImageViewer(QWidget):
         self._push_undo()
         for key, value in changed.items():
             setattr(obj, key, value)
+        if "levels" in changed:
+            self._unify_contour_styles(first=[obj])
         if obj.kind != "point" and not obj.is_contour:
             self._recalculate_object(obj)
         self.objects_changed.emit()
@@ -3680,6 +3714,7 @@ class ImageViewer(QWidget):
         )
         self._push_undo()
         self.objects.append(obj)
+        self._unify_contour_styles(last=[obj])
         self.objects_changed.emit()
         self._temp.clear()
         self.update()
@@ -3695,6 +3730,7 @@ class ImageViewer(QWidget):
         )
         self._push_undo()
         self.objects.append(obj)
+        self._unify_contour_styles(last=[obj])
         self.objects_changed.emit()
         self._temp.clear()
         self.update()
@@ -3735,6 +3771,7 @@ class ImageViewer(QWidget):
         self.scale_info    = ScaleInfo(*snap["scale_info"])
         self.objects       = [DiagramObject.from_dict(d) for d in snap["objects"]]
         self.legend_title  = snap.get("legend_title", "Legend")
+        self._unify_contour_styles(first=self.objects)
         self._temp.clear()
         self._selection.clear()
         self.state_restored.emit()

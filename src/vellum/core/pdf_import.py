@@ -35,6 +35,15 @@ from .models import DiagramObject, MARKUP_NAMES, Point, ScaleInfo
 
 PRIVATE_KEY = "Vellum"
 
+# Version of the private data under PRIVATE_KEY. 2 added page rotation and
+# check point, ISO 8601 timestamps and one style per contour reference;
+# version 1 data reads as version 2 with no rotation and no check point.
+FORMAT_VERSION = 2
+
+
+class NewerFormatError(ValueError):
+    """The PDF holds Vellum data from a newer version than this one reads."""
+
 # Line endings Vellum draws. Any other ending (butt, circle, slash, ...)
 # leaves the markup in the PDF as it is rather than lose its look.
 ARROW_ENDS = ("None", "OpenArrow", "ClosedArrow")
@@ -670,11 +679,27 @@ def _page_scale(doc: fitz.Document, page: fitz.Page, dpi: float) -> Optional[Sca
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _refuse_newer(doc: fitz.Document) -> None:
+    """Raise NewerFormatError if any page or markup carries Vellum data newer
+    than FORMAT_VERSION: reading it in part and saving would lose the rest."""
+    for page in doc:
+        xrefs = [page.xref] + [a.xref for a in page.annots()]
+        for xref in xrefs:
+            data = _private(doc, xref)
+            version = data.get("version", 1) if data else 1
+            if isinstance(version, int) and version > FORMAT_VERSION:
+                raise NewerFormatError(
+                    f"This PDF was saved by a newer version of Vellum (data format "
+                    f"{version}). This version reads up to format {FORMAT_VERSION}. "
+                    "Update Vellum to open it.")
+
+
 def import_markups(doc: fitz.Document, dpi: float) -> Dict[int, PageImport]:
     """Turn every page's markups that Vellum can draw into objects, and
     delete those markups from `doc` so a render of it shows only the page
     and the markups Vellum leaves alone. Pages with nothing to import are
     left out of the result."""
+    _refuse_newer(doc)
     result: Dict[int, PageImport] = {}
     for page in doc:
         c = PageCoords(page, dpi)

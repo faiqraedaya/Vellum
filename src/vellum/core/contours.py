@@ -72,6 +72,36 @@ def _ref_key(reference: str) -> str:
     return " ".join(str(reference).split()).casefold()
 
 
+def _level_style(level: dict) -> Tuple[str, float]:
+    return level.get("color", "") or "", float(level.get("width", 0.0) or 0.0)
+
+
+def unify_styles(objects: list) -> List[str]:
+    """Give every contour level that shares a reference (as _ref_key
+    matches them) one colour and width across `objects`: the first level
+    met for each reference sets them. Pass the objects in priority order
+    (an edited object first; a newly drawn one last, so it takes the
+    document's existing style). Returns the references whose levels had
+    different styles before, for a warning; empty if none did."""
+    styles: dict = {}
+    clashes: dict = {}
+    for obj in objects:
+        for level in obj.levels:
+            key = _ref_key(level.get("reference", ""))
+            style = _level_style(level)
+            if key not in styles:
+                styles[key] = style
+            elif styles[key] != style:
+                clashes.setdefault(key, str(level.get("reference", "")).strip())
+            color, width = styles[key]
+            level["color"] = color
+            if width > 0:
+                level["width"] = width
+            else:
+                level.pop("width", None)
+    return list(clashes.values())
+
+
 def build_contour_groups(contour_objs: list, scale_factor: float,
                          default_color: str = "") -> list:
     """Group contour levels across all contour objects by reference label,

@@ -49,6 +49,12 @@ def is_svg(data: bytes) -> bool:
     return head.startswith((b"<svg", b"<?xml", b"<!--", b"<!doctype svg")) and b"<svg" in head
 
 
+def now_stamp() -> str:
+    """The current local date and time as ISO 8601 to the second, e.g.
+    2026-12-07T14:03:00. Objects saved before format 2 hold the time only."""
+    return datetime.now().isoformat(timespec="seconds")
+
+
 # Units that mean a page or object has no real-world scale.
 UNCALIBRATED_UNITS = ("", "px")
 
@@ -125,7 +131,7 @@ class DiagramObject:
     points: list = field(default_factory=list)   # [[x, y], ...] image coords
     unit: str = "px"
     value: float = 0.0   # pre-computed measurement value; unused for points
-    timestamp: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
+    timestamp: str = field(default_factory=now_stamp)
     # Contour levels: [{"reference": str, "distance": float, "color": "#rrggbb"}]
     levels: list = field(default_factory=list)
     # Per-object line color override for non-contour objects ("" = kind default)

@@ -205,3 +205,19 @@ def test_page_data_without_rotation_loads_unrotated(tmp_path):
     assert imp.scale.unit == "m"
     assert imp.rotation_deg == 0.0
     assert imp.check_point == {}
+
+
+def test_newer_format_is_refused():
+    from vellum.core.pdf_import import FORMAT_VERSION, NewerFormatError
+    doc = fitz.open(); page = doc.new_page(width=300, height=200)
+    data = {"version": FORMAT_VERSION + 1, "dpi": DPI,
+            "scale_info": ScaleInfo().to_dict(), "origin": Point(0, 0).to_dict()}
+    doc.xref_set_key(page.xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(data)))
+    with pytest.raises(NewerFormatError, match="newer version of Vellum"):
+        import_markups(doc, DPI)
+
+
+def test_new_objects_have_iso_timestamps():
+    from datetime import datetime
+    stamp = DiagramObject(kind="point").timestamp
+    assert datetime.fromisoformat(stamp).date() == datetime.now().date()
