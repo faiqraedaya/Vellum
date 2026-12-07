@@ -49,6 +49,10 @@ def is_svg(data: bytes) -> bool:
     return head.startswith((b"<svg", b"<?xml", b"<!--", b"<!doctype svg")) and b"<svg" in head
 
 
+# Units that mean a page or object has no real-world scale.
+UNCALIBRATED_UNITS = ("", "px")
+
+
 @dataclass
 class ScaleInfo:
     pixel_distance: float = 1.0
@@ -58,6 +62,13 @@ class ScaleInfo:
     @property
     def scale_factor(self) -> float:
         return self.real_distance / self.pixel_distance if self.pixel_distance > 0 else 1.0
+
+    @property
+    def is_calibrated(self) -> bool:
+        """True if the page has a real-world scale: set in Vellum or read
+        from an imported PDF viewport. A page left in pixels is not."""
+        return (self.unit not in UNCALIBRATED_UNITS
+                and self.pixel_distance > 0 and self.real_distance > 0)
 
     def to_dict(self) -> dict:
         return {
@@ -210,7 +221,16 @@ class DiagramObject:
 
     def measurements(self) -> list:
         """Ordered [(label, value_string)] measurements for this object, derived
-        from `measures` (falling back to the primary `value` for older data)."""
+        from `measures` (falling back to the primary `value` for older data).
+        Values in pixels say so, so they are not mistaken for real sizes;
+        angles do not depend on the scale."""
+        out = self._raw_measurements()
+        if self.unit in UNCALIBRATED_UNITS:
+            out = [(lbl, val if lbl == "Angle" else f"{val} (uncalibrated)")
+                   for lbl, val in out]
+        return out
+
+    def _raw_measurements(self) -> list:
         u = self.unit
         m = self.measures or {}
         if self.kind in ("distance", "polyline"):

@@ -12,7 +12,7 @@ from vellum.core.measure import (
     angle_deg, ellipse_circumference, ellipse_measures, format_sig,
     polygon_area_perimeter, polyline_length,
 )
-from vellum.core.models import DiagramObject
+from vellum.core.models import DiagramObject, ScaleInfo
 
 
 def _exact_ellipse_circumference(a: float, b: float, n: int = 20000) -> float:
@@ -131,3 +131,21 @@ def test_label_never_scientific():
     obj = DiagramObject(kind="polygon", unit="m",
                         measures={"area": 123456.0, "perimeter": 1500.0})
     assert obj.measurements() == [("Area", "123,500 m²"), ("Perimeter", "1,500 m")]
+
+
+@pytest.mark.parametrize("scale, expected", [
+    (ScaleInfo(1.0, 1.0, "px"), False),       # a new page
+    (ScaleInfo(100.0, 5.0, ""), False),
+    (ScaleInfo(0.0, 5.0, "m"), False),
+    (ScaleInfo(100.0, 0.0, "m"), False),
+    (ScaleInfo(100.0, 5.0, "m"), True),
+])
+def test_is_calibrated(scale, expected):
+    assert scale.is_calibrated is expected
+
+
+def test_uncalibrated_labels_say_so():
+    line = DiagramObject(kind="distance", unit="px", measures={"length": 120.0})
+    assert line.measurements() == [("Length", "120 px (uncalibrated)")]
+    angle = DiagramObject(kind="angle", unit="°", measures={"angle": 45.0})
+    assert angle.measurements() == [("Angle", "45.00°")]

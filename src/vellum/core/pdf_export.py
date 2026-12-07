@@ -207,10 +207,6 @@ def measure_dict(scale: ScaleInfo, dpi: float, origin_pdf: Optional[Tuple[float,
     return "".join(parts)
 
 
-def _is_calibrated(scale: ScaleInfo) -> bool:
-    return bool(scale.unit) and scale.unit != "px" and scale.scale_factor > 0
-
-
 # ---------------------------------------------------------------------------
 # Scratch drawing: one scratch page per appearance, in image pixels
 # ---------------------------------------------------------------------------
@@ -400,7 +396,7 @@ class _PageWriter:
         self.derot = page.derotation_matrix
         self._probe_pdf_offset()
         self.coords = PageCoords(page, exp.dpi)
-        self.calibrated = _is_calibrated(markup.scale)
+        self.calibrated = markup.scale.is_calibrated
         self.measure = None
         if self.calibrated:
             o = self.to_pdf(markup.origin.x, markup.origin.y)

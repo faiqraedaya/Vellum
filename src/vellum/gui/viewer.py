@@ -2524,6 +2524,8 @@ class ImageViewer(QWidget):
     def paste(self, screen_pos: Optional[QPointF] = None):
         if not self._clipboard:
             return
+        if any(o.is_contour for o in self._clipboard) and self._contours_blocked():
+            return
         all_pts = [p for obj in self._clipboard for p in obj.points]
         if screen_pos is not None and all_pts:
             img_pos = self._screen_to_img(screen_pos)
@@ -2663,6 +2665,10 @@ class ImageViewer(QWidget):
         tool    = self.current_tool
 
         img_pt = Point(img_pos.x(), img_pos.y())
+
+        if (tool in (Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR)
+                and not self._temp and self._contours_blocked()):
+            return
 
         if tool == Tool.SET_ORIGIN:
             dlg = SetOriginDialog(self)
@@ -3571,6 +3577,18 @@ class ImageViewer(QWidget):
             kind="image", name=self._default_object_name("image"),
             points=[[p0.x, p0.y], corner],
             image=base64.b64encode(data).decode("ascii")))
+
+    def _contours_blocked(self) -> bool:
+        """True, after telling the user why, if this page has no scale.
+        Contour distances are real-world sizes: on a page in pixels a 50 m
+        level would be drawn as a 50 px ring that looks like a real result."""
+        if self.scale_info.is_calibrated:
+            return False
+        QMessageBox.information(
+            self, "Contours need a scale",
+            "This page has no scale, so contour distances cannot be drawn to size.\n\n"
+            "Set the scale first with Scale – distance (S) or Scale – coordinates (C).")
+        return True
 
     def _finish_polyline_contour(self):
         pts = [[p.x, p.y] for p in self._temp]
