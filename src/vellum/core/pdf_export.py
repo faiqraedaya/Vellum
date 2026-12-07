@@ -44,7 +44,7 @@ import fitz
 
 from . import contours
 from .fonts import FontResolver
-from .models import MARKUP_NAMES, DiagramObject, Point, ScaleInfo, callout_leader
+from .models import MARKUP_NAMES, DiagramObject, Point, ScaleInfo, callout_leader, is_svg
 from .pdf_import import PRIVATE_KEY, PageCoords, signature, strip_markups
 
 VIEWPORT_NAME = "Vellum"
@@ -280,11 +280,17 @@ class _Canvas:
                           fill_opacity=opacity, opacity=opacity)
 
     def image(self, rect: fitz.Rect, data: bytes, opacity: float = 1.0):
-        self.page.insert_image(
-            fitz.Rect(self._p(rect.x0, rect.y0), self._p(rect.x1, rect.y1)),
-            stream=data, keep_proportion=False)
+        target = fitz.Rect(self._p(rect.x0, rect.y0), self._p(rect.x1, rect.y1))
+        if is_svg(data):
+            # MuPDF converts the SVG to PDF drawing operators, placed as a
+            # form XObject, so the picture stays vector at any zoom.
+            svg = fitz.open(stream=data, filetype="svg")
+            vector = fitz.open("pdf", svg.convert_to_pdf())
+            self.page.show_pdf_page(target, vector, 0, keep_proportion=False)
+        else:
+            self.page.insert_image(target, stream=data, keep_proportion=False)
         if opacity < 1.0:
-            # insert_image takes no opacity, so a graphics state setting it
+            # insert_image and show_pdf_page take no opacity, so a graphics state setting it
             # (/ca, non-stroking alpha, is the one an image is painted with:
             # ISO 32000-1, 11.6.4.4) goes ahead of the drawing. The opacity
             # then sits in the appearance stream, as the other shapes' does,
@@ -652,8 +658,10 @@ class _PageWriter:
 
     def _private(self, obj: DiagramObject) -> dict:
         d = obj.to_dict()
-        # The image itself is in the PDF already, as the markup's /Image.
-        d["image"] = ""
+        # A raster image is in the PDF already, as the markup's /Image. An
+        # SVG has no /Image to come back from, so its source stays here.
+        if obj.kind != "image" or not is_svg(base64.b64decode(obj.image or "")):
+            d["image"] = ""
         return {"version": FORMAT_VERSION, "object": d}
 
     def _stroked(self, idx, obj, annot, pts, closed, fallback, anchor, intent):
@@ -827,6 +835,10 @@ class _PageWriter:
 
         def link_image(ap_xref: int):
             # Bluebeam reads the picture from /Image, not from the appearance.
+            # An SVG has no single image to point to (only, perhaps, a raster
+            # embedded within it), so it goes by its appearance alone.
+            if is_svg(data):
+                return
             img = _find_image(self.doc, ap_xref)
             if img:
                 self.doc.xref_set_key(annot_xref, "Image", f"{img} 0 R")

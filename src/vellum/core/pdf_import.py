@@ -480,7 +480,11 @@ def _foreign(doc: fitz.Document, annot: fitz.Annot, kind: str, c: PageCoords
                 a1, a2 = a2, a1
             obj.start_angle, obj.end_angle = a1, a2
         elif kind == "image":
-            obj.image = _image_b64(doc, int(_value(doc, xref, "Image")[1].split()[0]))
+            # Vellum's own SVG images carry no /Image: _restore keeps their
+            # source from the private data and takes only the geometry here.
+            ikind, ival = _value(doc, xref, "Image")
+            if ikind == "xref":
+                obj.image = _image_b64(doc, int(ival.split()[0]))
             obj.line_width = 0.0
     elif kind in ("textbox", "callout"):
         st = _text_style(doc, xref)

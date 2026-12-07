@@ -38,6 +38,15 @@ def callout_leader(points: list) -> tuple:
     return list(tip), list(knee), [cx, cy]
 
 
+def is_svg(data: bytes) -> bool:
+    """True if an image markup's picture is SVG source, drawn and exported as
+    vectors, rather than a raster format."""
+    # The root element follows an optional BOM, XML declaration, comments and
+    # doctype, all of which fit well within the first few KB.
+    head = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return head.startswith((b"<svg", b"<?xml", b"<!--", b"<!doctype svg")) and b"<svg" in head
+
+
 @dataclass
 class ScaleInfo:
     pixel_distance: float = 1.0

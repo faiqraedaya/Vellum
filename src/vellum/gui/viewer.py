@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
-from PySide6.QtCore import QEvent, QPoint, Qt, QPointF, QRect, QRectF, QSize, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QPointF, QRect, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontInfo, QFontMetrics, QImage, QPainter, QPalette, QPen,
     QPixmap, QPolygonF,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QMenu, QMessageBox, QPlainTextEdit,
     QSizePolicy, QTabBar, QToolButton, QWidget,
 )
+from PySide6.QtSvg import QSvgRenderer
 
 from ..core.constants import Tool
 from ..core import contours, page_labels, pages, snap
@@ -25,7 +26,7 @@ from .dialogs import (
     ScaleCoordsDialog, ScaleDistanceDialog, SetOriginDialog, TextBoxDialog,
     textbox_fields,
 )
-from ..core.models import DiagramObject, Point, ScaleInfo, callout_leader
+from ..core.models import DiagramObject, Point, ScaleInfo, callout_leader, is_svg
 from ..core.pdf_export import ExportStyle, PageMarkup, arc_points, arrowhead
 from ..core.pdf_import import PageImport, import_markups
 from . import icons
@@ -151,15 +152,37 @@ def _snap_cardinal(base: QPointF, pos: QPointF) -> QPointF:
     return QPointF(base.x() + dist * math.cos(snapped), base.y() + dist * math.sin(snapped))
 
 
-def _square_box(base: QPointF, pos: QPointF) -> QPointF:
-    """Constrain the opposite corner so the box base→pos is square (for a 1:1
-    ellipse / circle while holding Shift)."""
+def _square_box(base: QPointF, pos: QPointF, aspect: float = 1.0) -> QPointF:
+    """Constrain the opposite corner so the box base→pos has width/height
+    `aspect` (1 gives a square, for a circle while holding Shift)."""
     dx = pos.x() - base.x()
     dy = pos.y() - base.y()
-    m = max(abs(dx), abs(dy))
+    w = max(abs(dx), abs(dy) * aspect)
     sx = -1.0 if dx < 0 else 1.0
     sy = -1.0 if dy < 0 else 1.0
-    return QPointF(base.x() + sx * m, base.y() + sy * m)
+    return QPointF(base.x() + sx * w, base.y() + sy * w / aspect)
+
+
+def _decode_picture(data: bytes):
+    """An image markup's picture: a QSvgRenderer for SVG (drawn as vectors),
+    else a QPixmap; None if the data cannot be read."""
+    if is_svg(data):
+        renderer = QSvgRenderer(QByteArray(data))
+        return renderer if renderer.isValid() else None
+    img = QImage.fromData(data)
+    return None if img.isNull() else QPixmap.fromImage(img)
+
+
+def _picture_size(pic) -> Optional[Tuple[float, float]]:
+    """A picture's natural width and height, or None if it has no area. An
+    SVG's is its viewBox, falling back to its width and height attributes."""
+    if isinstance(pic, QSvgRenderer):
+        box = pic.viewBoxF()
+        w, h = (box.width(), box.height()) if box.isValid() else (
+            pic.defaultSize().width(), pic.defaultSize().height())
+    else:
+        w, h = pic.width(), pic.height()
+    return (w, h) if w > 0 and h > 0 else None
 
 
 def _ellipse_circumference(a: float, b: float) -> float:
@@ -1703,27 +1726,32 @@ class ImageViewer(QWidget):
         if len(obj.points) < 2:
             return
         rect = self._screen_box(obj)
-        pm = self._image_pixmap(obj)
-        if pm is not None:
+        pic = self._image_picture(obj)
+        if pic is not None:
             painter.save()
             painter.setOpacity(max(0.0, min(1.0, obj.opacity)))
-            painter.drawPixmap(rect, pm, QRectF(pm.rect()))
+            if isinstance(pic, QSvgRenderer):
+                # Drawn as vectors at the current zoom, never via a bitmap.
+                pic.setAspectRatioMode(Qt.AspectRatioMode.IgnoreAspectRatio)
+                pic.render(painter, rect)
+            else:
+                painter.drawPixmap(rect, pic, QRectF(pic.rect()))
             painter.restore()
-        if selected or pm is None:
+        if selected or pic is None:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(_SEL_COLOR if selected else _BBOX_COLOR, 1, Qt.PenStyle.DashLine))
             painter.drawRect(rect)
 
-    def _image_pixmap(self, obj: DiagramObject) -> Optional[QPixmap]:
-        """The decoded picture of an image markup, decoded once per change."""
+    def _image_picture(self, obj: DiagramObject):
+        """The decoded picture of an image markup (a QPixmap, or a
+        QSvgRenderer for SVG), decoded once per change; None if unreadable."""
         key = hash(obj.image)
         cached = self._image_cache.get(obj.uid)
         if cached is not None and cached[0] == key:
             return cached[1]
-        img = QImage.fromData(base64.b64decode(obj.image)) if obj.image else QImage()
-        pm = None if img.isNull() else QPixmap.fromImage(img)
-        self._image_cache[obj.uid] = (key, pm)
-        return pm
+        pic = _decode_picture(base64.b64decode(obj.image)) if obj.image else None
+        self._image_cache[obj.uid] = (key, pic)
+        return pic
 
     def _paint_callout(self, painter, obj, selected):
         if len(obj.points) < 4:
@@ -2236,12 +2264,18 @@ class ImageViewer(QWidget):
             obj = self.objects[self._vtx_drag_obj]
             ox, oy = self._vtx_drag_start_pts[self._vtx_drag_vtx]
             new_pt = QPointF(ox + dx, oy + dy)
-            # Shift while resizing an ellipse keeps it a circle: constrain the
-            # dragged corner square relative to the (fixed) opposite corner.
-            if (obj.kind in ("ellipse", "rectangle") and self._shift_pressed()
+            # Shift while resizing constrains the dragged corner relative to
+            # the (fixed) opposite corner: ellipses and rectangles go square,
+            # an image keeps the proportions it had when the drag began.
+            if (obj.kind in ("ellipse", "rectangle", "image") and self._shift_pressed()
                     and len(self._vtx_drag_start_pts) == 2):
                 fx, fy = self._vtx_drag_start_pts[1 - self._vtx_drag_vtx]
-                new_pt = _square_box(QPointF(fx, fy), new_pt)
+                aspect = 1.0
+                if obj.kind == "image":
+                    w0, h0 = abs(ox - fx), abs(oy - fy)
+                    if w0 > 0 and h0 > 0:
+                        aspect = w0 / h0
+                new_pt = _square_box(QPointF(fx, fy), new_pt, aspect)
                 self._snap_hit = None
             else:
                 self._snap_hit = self._snap_target(new_pt, exclude=self._vtx_drag_obj)
@@ -3556,28 +3590,30 @@ class ImageViewer(QWidget):
         p0, p1 = self._temp[0], self._temp[1]
         path, _ = QFileDialog.getOpenFileName(
             self, "Choose an image", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)")
+            "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.svg)")
         if not path:
             self._temp.clear()
             self.update()
             return
         data = Path(path).read_bytes()
-        img = QImage.fromData(data)
-        if img.isNull() or img.height() == 0:
+        pic = _decode_picture(data)
+        size = _picture_size(pic) if pic is not None else None
+        if size is None:
             QMessageBox.warning(self, "Add image", f"Could not read an image from:\n{path}")
             self._temp.clear()
             self.update()
             return
         # Keep the picture's proportions, inside the box drawn from the first click.
         dx, dy = p1.x - p0.x, p1.y - p0.y
-        aspect = img.width() / img.height()
+        img_w, img_h = size
+        aspect = img_w / img_h
         w, h = abs(dx), abs(dy)
         if h == 0 or (w and w / h < aspect):
             h = w / aspect
         else:
             w = h * aspect
         if w == 0 or h == 0:
-            w, h = img.width(), img.height()
+            w, h = img_w, img_h
         corner = [p0.x + math.copysign(w, dx or 1), p0.y + math.copysign(h, dy or 1)]
         self._add_object(DiagramObject(
             kind="image", name=self._default_object_name("image"),

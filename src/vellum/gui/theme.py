@@ -802,11 +802,12 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
 }}
 
 /* -- ToolTip ----------------------------------------------- */
+/* A tooltip is its own top-level window with nothing behind it, so rgba()
+   and rounded corners render against black: opaque colours, square box. */
 QToolTip {{
-    background: {T.ink(0.92)};
-    color: {T.CANVAS};
-    border: none;
-    border-radius: {T.RADIUS}px;
+    background: {T.CANVAS};
+    color: {T.INK};
+    border: 1px solid {T.ink_hex(T.SURFACE_BORDER_STRONG)};
     padding: 6px 10px;
     font-size: {T.FONT_CAPTION}px;
 }}
@@ -1149,6 +1150,8 @@ def apply_theme(app: QApplication) -> None:
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor(Tokens.ACTION_TEXT))
     palette.setColor(QPalette.ColorRole.PlaceholderText,
                      QColor(Tokens.ink_hex(Tokens.INK_TERTIARY)))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(Tokens.CANVAS))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(Tokens.INK))
     app.setPalette(palette)
 
 
