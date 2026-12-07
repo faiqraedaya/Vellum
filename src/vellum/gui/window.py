@@ -1,54 +1,75 @@
-import json
 import os
+import subprocess
+from dataclasses import replace
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QPointF, QSettings, QSize, Slot
+import fitz  # PyMuPDF
+from PySide6.QtCore import Qt, QPointF, QSettings, QSize, QTimer, Slot
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QLabel, QMainWindow, QMenu, QMessageBox,
-    QListWidgetItem, QProgressBar, QSizePolicy, QStackedWidget, QToolBar, QWidget,
+    QApplication, QFileDialog, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+    QProgressBar, QSizePolicy, QStackedWidget, QToolBar, QWidget,
 )
 
-from ..core import pages
-from ..core.constants import Tool, TOOL_HELP, TOOL_LABELS, TOOL_SHORTCUTS
+from ..core import page_labels, pages
+from ..core.constants import Tool, TOOL_GROUPS, TOOL_HELP, TOOL_LABELS, TOOL_SHORTCUTS
 from . import icons
 from . import layout as ly
 from .commands import CommandsDialog
-from .dialogs import ExportDialog
+from .dialogs import ExportDialog, GridSpacingDialog
 from .home import HomePage
 from .new_page import NewPageDialog
 from ..core.fonts import FontResolver
 from ..core.models import DiagramObject, Point, ScaleInfo
-from ..core.pdf_export import export_pdf
-from .panel import RightPanel
+from ..core.pdf_export import export_pdf, export_pdf_bytes
+from ..core.snap import MM_PER_INCH
+from .document_panel import DocumentPanel
+from .pages_panel import PagesPanel
+from .panel import ObjectsPanel, Sidebar
+from .properties import PropertiesPanel
+from .search_panel import SearchPanel
 from .theme import FONTS_DIR, Tokens as T
 from .viewer import ImageViewer
 
 
 class MainWindow(QMainWindow):
-    # Derived from the narrowest arrangement that does not clip: the tool
-    # palette needs ~700 px before it folds into an overflow button, and the
-    # objects column will not go below its own minimum, leaving the canvas a
-    # usable width. Height covers the toolbar, a legible canvas, and the bar.
-    MIN_WIDTH = RightPanel.MIN_WIDTH + 712
+    # Height covers the toolbar, a legible canvas, and the bar. The width is
+    # the narrowest arrangement that does not clip: both sidebars at their
+    # own minimum beside the canvas at its own (set in __init__).
     MIN_HEIGHT = 640
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Vellum")
-        self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
-        self.resize(1400, 860)
+        self.resize(1600, 900)
 
-        self.viewer      = ImageViewer()
-        self.right_panel = RightPanel()
+        self.viewer = ImageViewer()
+        self.objects_panel = ObjectsPanel()
+        self.pages_panel = PagesPanel(self.viewer)
+        self.document_panel = DocumentPanel(self.viewer)
+        self.properties_panel = PropertiesPanel(self.viewer)
+        self.search_panel = SearchPanel(self.viewer)
+        # The document and its pages on the left; the selected object and
+        # text search on the right.
+        self.left_sidebar = Sidebar([
+            ("document", "Document properties", "document", self.document_panel),
+            ("pages", "Pages", "pages", self.pages_panel),
+            ("objects", "Objects", "objects", self.objects_panel),
+        ], rail_side="left")
+        self.left_sidebar.show_page("pages")
+        self.sidebar = Sidebar([
+            ("properties", "Properties", "properties", self.properties_panel),
+            ("search", "Search  (Ctrl+F)", "search", self.search_panel),
+        ])
+        self._page_clipboard: bytes = b""
 
-        # The canvas runs flush to its pane; the objects column carries the
-        # window margins so its content is not welded to the splitter.
-        panel_holder = QWidget()
-        holder_layout = ly.vbox(panel_holder, margin=T.MARGIN_WINDOW)
-        holder_layout.addWidget(self.right_panel)
-
-        splitter = ly.splitter(self.viewer, panel_holder,
-                               sizes=[1060, 340], stretch=[1, 0])
+        # The canvas runs flush to its pane; the sidebars carry the window
+        # margins so their content is not welded to the splitter.
+        splitter = ly.splitter(self.left_sidebar, self.viewer, self.sidebar,
+                               sizes=[400, 1000, 400], stretch=[0, 1, 0])
+        self.setMinimumSize(self.left_sidebar.minimumWidth() + self.viewer.minimumWidth()
+                            + self.sidebar.minimumWidth() + 2 * splitter.handleWidth(),
+                            self.MIN_HEIGHT)
 
         # The home page stands in for the workspace whenever no document is
         # open, so an empty window always offers a way to start.
@@ -75,31 +96,34 @@ class MainWindow(QMainWindow):
         self._connect_signals()
 
         self._set_tool(Tool.PAN)
-        self._syncing_selection = False
         self._last_open_dir = ""
 
         settings = QSettings("Vellum", "Vellum")
         self._recent_files: list[str] = settings.value("recentFiles", [])
         if isinstance(self._recent_files, str):
             self._recent_files = [self._recent_files]
-        self._recent_sessions: list[str] = settings.value("recentSessions", [])
-        if isinstance(self._recent_sessions, str):
-            self._recent_sessions = [self._recent_sessions]
-
-        # Map: image/pdf file path -> last-attached session path
-        raw_map = settings.value("fileSessionMap", "")
-        try:
-            self._file_session_map: dict[str, str] = (
-                json.loads(raw_map) if raw_map else {}
-            )
-            if not isinstance(self._file_session_map, dict):
-                self._file_session_map = {}
-        except (json.JSONDecodeError, TypeError):
-            self._file_session_map = {}
+        # Left behind by versions before 2.1, which saved JSON sessions.
+        for key in ("recentSessions", "fileSessionMap"):
+            settings.remove(key)
 
         self._update_recent_menu()
-        self._update_recent_session_menu()
         self._refresh_ui_for_active_tab()
+        # Asked once the window is on screen, so the question has a window
+        # to belong to.
+        QTimer.singleShot(0, self._offer_last_file)
+
+    def _offer_last_file(self):
+        """Offer to reopen the file opened or saved most recently."""
+        if not self._recent_files or not os.path.exists(self._recent_files[0]):
+            return
+        path = self._recent_files[0]
+        buttons = QMessageBox.StandardButton
+        reply = QMessageBox.question(
+            self, "Open last file",
+            f"Open the file you were last working on?\n\n{path}",
+            buttons.Yes | buttons.No, buttons.Yes)
+        if reply == buttons.Yes:
+            self._load_path(path)
 
     # ------------------------------------------------------------------
     # Menus
@@ -114,13 +138,10 @@ class MainWindow(QMainWindow):
         self._add_action(file_menu, "&Open…",         "Ctrl+O",        self.open_file)
         self._recent_menu = file_menu.addMenu("Open &recent")
         file_menu.addSeparator()
-        self._add_action(file_menu, "&Save session",     "Ctrl+S",       self.save_session)
-        self._add_action(file_menu, "Save session &as…", "Ctrl+Shift+S", self.save_session_as)
-        self._add_action(file_menu, "&Load session…",    "Ctrl+Shift+O", self.load_session)
-        self._recent_session_menu = file_menu.addMenu("Load &recent session")
+        self._add_action(file_menu, "&Save",          "Ctrl+S",        self.save)
+        self._add_action(file_menu, "Save &as…",      "Ctrl+Shift+S",  self.save_as)
         file_menu.addSeparator()
         self._add_action(file_menu, "&Export data…",  "Ctrl+E",        self.show_export)
-        self._add_action(file_menu, "Export as &PDF with markups…", "Ctrl+Shift+P", self.export_markup_pdf)
         self._add_action(file_menu, "Export &view as image…", "Ctrl+Shift+E", self.export_view_image)
         self._add_action(file_menu, "Snapshot view to &clipboard", "Ctrl+Shift+C", self.snapshot_view_to_clipboard)
         file_menu.addSeparator()
@@ -139,9 +160,21 @@ class MainWindow(QMainWindow):
         self._add_action(edit_menu, "&Delete selected", "Del",         self._on_delete_selected)
         edit_menu.addSeparator()
         self._add_action(edit_menu, "Clear &all",     None,            self._on_clear_all)
+        edit_menu.addSeparator()
+        self._add_action(edit_menu, "&Find text…",    "Ctrl+F",        self.show_search)
 
         # View
         view_menu = mb.addMenu("&View")
+        # The user's choice is remembered; the home page hides the toolbar
+        # regardless, since none of its tools apply before a document is open.
+        self._show_toolbar_act = QAction("Show &toolbar", self)
+        self._show_toolbar_act.setCheckable(True)
+        self._show_toolbar_act.setChecked(
+            QSettings("Vellum", "Vellum").value("showToolbar", True, type=bool))
+        self._show_toolbar_act.setShortcut(QKeySequence("Ctrl+T"))
+        self._show_toolbar_act.toggled.connect(self._on_toolbar_toggled)
+        view_menu.addAction(self._show_toolbar_act)
+        view_menu.addSeparator()
         self._add_action(view_menu, "Fit to &window", "Ctrl+0",        self.viewer.fit_to_window)
         self._add_action(view_menu, "Zoom &in",       "Ctrl+=",
                          lambda: self.viewer.set_zoom(self.viewer.zoom * 1.25))
@@ -171,19 +204,72 @@ class MainWindow(QMainWindow):
         self._add_action(view_menu, "Edit legend &title…", None,
                          self.viewer.edit_legend_title)
 
+        # Grid and snapping: remembered between runs, and shared by every
+        # document, as the user sets them up once for the way they work.
+        view_menu.addSeparator()
+        self._snap_actions = [
+            self._toggle_action("Show &grid", "Shift+F9", "grid", "showGrid",
+                                self.viewer.set_grid_visible,
+                                "Show grid"),
+            self._toggle_action("Snap to g&rid", "Ctrl+Shift+F9", "snap-grid", "snapToGrid",
+                                self.viewer.set_snap_to_grid,
+                                "Snap to grid intersections"),
+            self._toggle_action("Snap to &content", "Ctrl+Shift+F8", "snap-content",
+                                "snapToContent", self.viewer.set_snap_to_content,
+                                "Snap to the lines and corners of a PDF drawing"),
+            self._toggle_action("Snap to &markup", "Ctrl+Shift+F7", "snap-markup",
+                                "snapToMarkup", self.viewer.set_snap_to_markup,
+                                "Snap to the vertices and edges of markups"),
+        ]
+        for act in self._snap_actions:
+            view_menu.addAction(act)
+        self._add_action(view_menu, "Grid &spacing…", None, self.edit_grid_spacing)
+        settings = QSettings("Vellum", "Vellum")
+        spacing_mm = settings.value("gridSpacingMm", self.viewer.grid_spacing_mm, type=float)
+        if spacing_mm > 0:
+            self.viewer.set_grid_spacing_mm(spacing_mm)
+        spacing_world = settings.value("gridSpacingWorld", 0.0, type=float)
+        if settings.value("gridUnit", "mm", type=str) == GridSpacingDialog.WORLD and spacing_world > 0:
+            self.viewer.set_grid_spacing_world(spacing_world)
+
         # Tools
         tools_menu = mb.addMenu("&Tools")
-        for tool in Tool:
-            act = QAction(TOOL_LABELS[tool], self)
-            act.setShortcut(QKeySequence(TOOL_SHORTCUTS[tool]))
-            act.triggered.connect(lambda checked, t=tool: self._set_tool(t))
-            tools_menu.addAction(act)
+        for group, tools in TOOL_GROUPS:
+            sub = tools_menu.addMenu(group)
+            for tool in tools:
+                # The submenu already says what kind of tool it is.
+                act = QAction(TOOL_LABELS[tool].removeprefix("Add ").capitalize(), self)
+                act.setShortcut(QKeySequence(TOOL_SHORTCUTS[tool]))
+                act.triggered.connect(lambda checked, t=tool: self._set_tool(t))
+                sub.addAction(act)
 
         # Help
         help_menu = mb.addMenu("&Help")
         self._add_action(help_menu, "&Commands…", "F1", self.show_commands)
         help_menu.addSeparator()
         self._add_action(help_menu, "&About", None, self.show_about)
+
+    def _toggle_action(self, label: str, shortcut: str, glyph: str, key: str,
+                       slot, tip: str) -> QAction:
+        """A checkable action whose state is saved under `key` and applied
+        through `slot`, now and on every toggle."""
+        act = QAction(icons.action_icon(glyph), label, self)
+        act.setCheckable(True)
+        act.setShortcut(QKeySequence(shortcut))
+        act.setToolTip(f"{tip}  ({shortcut})")
+        # The menus carry no icons anywhere else.
+        act.setIconVisibleInMenu(False)
+        on = QSettings("Vellum", "Vellum").value(key, False, type=bool)
+        act.setChecked(on)
+        slot(on)
+        name = label.replace("&", "")
+
+        def toggled(checked: bool):
+            slot(checked)
+            QSettings("Vellum", "Vellum").setValue(key, checked)
+            self.set_status(f"{name}: {'on' if checked else 'off'}")
+        act.toggled.connect(toggled)
+        return act
 
     def _add_action(self, menu, label: str, shortcut, slot):
         act = QAction(label, self)
@@ -214,9 +300,9 @@ class MainWindow(QMainWindow):
         open_act = tb.addAction(icons.action_icon("open"), "Open")
         open_act.setToolTip("Open image or PDF  (Ctrl+O)")
         open_act.triggered.connect(self.open_file)
-        save_act = tb.addAction(icons.action_icon("save"), "Save session")
-        save_act.setToolTip("Save session  (Ctrl+S)")
-        save_act.triggered.connect(self.save_session)
+        save_act = tb.addAction(icons.action_icon("save"), "Save")
+        save_act.setToolTip("Save  (Ctrl+S)")
+        save_act.triggered.connect(self.save)
         export_act = tb.addAction(icons.action_icon("export"), "Export")
         export_act.setToolTip("Export data  (Ctrl+E)")
         export_act.triggered.connect(self.show_export)
@@ -227,14 +313,7 @@ class MainWindow(QMainWindow):
         self._tool_group = QActionGroup(self)
         self._tool_group.setExclusive(True)
 
-        groups = [
-            [Tool.PAN, Tool.SELECT, Tool.ZOOM_RECT],
-            [Tool.SET_ORIGIN, Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS],
-            [Tool.ADD_POINT, Tool.ADD_LINE, Tool.ADD_ANGLE, Tool.ADD_POLYGON,
-             Tool.ADD_POLYLINE, Tool.ADD_ELLIPSE, Tool.ADD_TEXTBOX],
-            [Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR],
-        ]
-        for gi, group in enumerate(groups):
+        for gi, (_, group) in enumerate(TOOL_GROUPS):
             for tool in group:
                 act = QAction(icons.tool_icon(tool), TOOL_LABELS[tool], self)
                 act.setCheckable(True)
@@ -243,8 +322,12 @@ class MainWindow(QMainWindow):
                 self._tool_group.addAction(act)
                 tb.addAction(act)
                 self._tool_actions[tool] = act
-            if gi < len(groups) - 1:
+            if gi < len(TOOL_GROUPS) - 1:
                 tb.addSeparator()
+
+        tb.addSeparator()
+        for act in self._snap_actions:
+            tb.addAction(act)
 
         # PDF navigation — hidden unless a multi-page PDF is active
         self._pdf_sep = tb.addSeparator()
@@ -279,12 +362,18 @@ class MainWindow(QMainWindow):
 
     def _load_path(self, path: str):
         """Open `path` as a brand-new tab in the viewer."""
-        idx = self.viewer.open_in_new_tab(path)
-        if idx < 0:
-            QMessageBox.warning(self, "Open file", f"Could not open:\n{path}")
+        try:
+            self.viewer.open_in_new_tab(path)
+        except ValueError as e:
+            QMessageBox.warning(self, "Open file", str(e))
             return
-
         self._last_open_dir = os.path.dirname(path)
+        self._remember_recent(path)
+        self._refresh_ui_for_active_tab()
+        if not path.lower().endswith(".pdf"):
+            self.set_status(f"{os.path.basename(path)} opened as a new PDF")
+
+    def _remember_recent(self, path: str):
         if path in self._recent_files:
             self._recent_files.remove(path)
         self._recent_files.insert(0, path)
@@ -292,119 +381,8 @@ class MainWindow(QMainWindow):
         self._save_recents()
         self._update_recent_menu()
 
-        # Offer to also load the last-attached session for this file.
-        self._maybe_offer_associated_session(path)
-
-        # Refresh dependent UI for the now-active tab.
-        self._refresh_ui_for_active_tab()
-
-    def _maybe_offer_associated_session(self, file_path: str):
-        norm = os.path.normcase(os.path.abspath(file_path))
-        session_path = self._file_session_map.get(norm)
-        if not session_path or not os.path.exists(session_path):
-            if session_path and not os.path.exists(session_path):
-                # Stale association — clean up
-                del self._file_session_map[norm]
-                self._save_file_session_map()
-            return
-        reply = QMessageBox.question(
-            self, "Open associated session",
-            f"Vellum last opened this file with the session:\n\n"
-            f"{session_path}\n\n"
-            "Open that session too?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self._do_load_session(session_path)
-
     def _save_recents(self):
         QSettings("Vellum", "Vellum").setValue("recentFiles", self._recent_files)
-
-    def _update_recent_session_menu(self):
-        self._recent_session_menu.clear()
-        for path in self._recent_sessions:
-            act = QAction(path, self)
-            act.triggered.connect(lambda checked, p=path: self._open_recent_session(p))
-            self._recent_session_menu.addAction(act)
-        self._recent_session_menu.setEnabled(bool(self._recent_sessions))
-
-    def _open_recent_session(self, path: str):
-        if not os.path.exists(path):
-            QMessageBox.warning(self, "Load recent session", f"File not found:\n{path}")
-            self._recent_sessions = [p for p in self._recent_sessions if p != path]
-            self._save_recent_sessions()
-            self._update_recent_session_menu()
-            return
-        self._do_load_session(path)
-
-    def _do_load_session(self, path: str):
-        if self.viewer.current_tab_index < 0:
-            QMessageBox.information(
-                self, "Load session",
-                "Open an image or PDF first, then load a session into its tab.",
-            )
-            return
-
-        # Rebuilding a session has to run on the UI thread - it constructs the
-        # viewer's own objects - so the controls that would re-enter it are
-        # disabled for the duration instead, and the status bar carries the
-        # progress rather than a modal dialog stealing the window.
-        self._set_inputs_enabled(False)
-        self.set_busy(True, "Loading session…")
-        self._progress.setRange(0, 0)
-        QApplication.processEvents()
-
-        def on_progress(cur: int, total: int):
-            if total > 0:
-                self._progress.setRange(0, total)
-                self._progress.setValue(cur)
-                self.set_status(f"Loading objects… ({cur} of {total})")
-            QApplication.processEvents()
-
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.viewer.load_session(data, progress=on_progress)
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
-            QMessageBox.critical(self, "Load session", f"Could not load session:\n{e}")
-            self.set_status(f"Could not load {os.path.basename(path)}: {e}")
-            return
-        finally:
-            # Released on failure as well as on success - a stuck busy state
-            # would leave the whole window dead.
-            self.set_busy(False)
-            self._progress.setRange(0, 0)
-            self._set_inputs_enabled(True)
-        self._refresh_ui_for_active_tab()
-        self.viewer.set_current_tab_session_path(path)
-        self._remember_file_session_link(self.viewer.current_tab_file_path(), path)
-        self.set_status(f"Session loaded from {path}")
-        if path in self._recent_sessions:
-            self._recent_sessions.remove(path)
-        self._recent_sessions.insert(0, path)
-        self._recent_sessions = self._recent_sessions[:10]
-        self._save_recent_sessions()
-        self._update_recent_session_menu()
-
-    def _save_recent_sessions(self):
-        QSettings("Vellum", "Vellum").setValue("recentSessions", self._recent_sessions)
-
-    # ------------------------------------------------------------------
-    # File ↔ session association memory
-    # ------------------------------------------------------------------
-
-    def _remember_file_session_link(self, file_path: str, session_path: str):
-        if not file_path or not session_path:
-            return
-        norm = os.path.normcase(os.path.abspath(file_path))
-        self._file_session_map[norm] = session_path
-        self._save_file_session_map()
-
-    def _save_file_session_map(self):
-        QSettings("Vellum", "Vellum").setValue(
-            "fileSessionMap", json.dumps(self._file_session_map),
-        )
 
     # ------------------------------------------------------------------
     # Tab events
@@ -412,41 +390,109 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def _on_tab_changed(self, idx: int):
+        # Search results point into the document they came from.
+        self.search_panel.clear()
         self._refresh_ui_for_active_tab()
 
     @Slot(int)
     def _on_tab_close_requested(self, idx: int):
-        if self.viewer.tab_has_session_state(idx):
-            tab_path = self.viewer.tab_file_path(idx) or "Untitled"
-            reply = QMessageBox.question(
-                self, "Close tab",
-                f"Close “{os.path.basename(tab_path)}”?\n\n"
-                "Unsaved measurements in this tab will be lost.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
+        if self._resolve_unsaved(idx):
+            self.viewer.close_tab(idx)
+
+    def _on_tab_menu(self, idx: int, global_pos):
+        path = self.viewer.tab_file_path(idx)
+        on_disk = bool(path) and os.path.exists(path)
+
+        def on_tab(slot):
+            # Save and export act on the active tab, so the clicked one
+            # becomes active first.
+            return lambda: (self.viewer.set_current_tab(idx), slot())
+
+        menu = QMenu(self)
+        menu.addAction("Close", lambda: self._on_tab_close_requested(idx))
+        menu.addAction("Close all", lambda: self._close_tabs(range(self.viewer.tab_count)))
+        others = menu.addAction("Close others", lambda: self._close_tabs(
+            i for i in range(self.viewer.tab_count) if i != idx))
+        others.setEnabled(self.viewer.tab_count > 1)
+        menu.addSeparator()
+        menu.addAction("Save", on_tab(self.save))
+        menu.addAction("Save as…", on_tab(self.save_as))
+        menu.addAction("Export data…", on_tab(self.show_export))
+        menu.addSeparator()
+        menu.addAction("Show in Explorer", lambda: subprocess.Popen(
+            f'explorer /select,"{os.path.normpath(path)}"')).setEnabled(on_disk)
+        menu.addAction("Copy path", lambda: QApplication.clipboard().setText(
+            os.path.normpath(path))).setEnabled(bool(path))
+        menu.exec(global_pos)
+
+    def _close_tabs(self, indices):
+        """Close tabs `indices`, offering to save each; stop if one is kept."""
+        for idx in sorted(indices, reverse=True):
+            if not self._resolve_unsaved(idx):
                 return
-        self.viewer.close_tab(idx)
+            self.viewer.close_tab(idx)
+
+    def _resolve_unsaved(self, idx: int) -> bool:
+        """Offer to save tab `idx` if it has unsaved changes. True if it may
+        close: saved, nothing to save, or the user chose to discard."""
+        if not self.viewer.tab_is_modified(idx):
+            return True
+        # Show the document being asked about, and make it the one saved.
+        self.viewer.set_current_tab(idx)
+        buttons = QMessageBox.StandardButton
+        reply = QMessageBox.question(
+            self, "Unsaved changes",
+            f"Save the changes to “{self.viewer.current_tab_label()}” before closing?",
+            buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save,
+        )
+        if reply == buttons.Save:
+            return self.save()
+        return reply == buttons.Discard
+
+    def closeEvent(self, event):
+        for idx in range(self.viewer.tab_count):
+            if not self._resolve_unsaved(idx):
+                event.ignore()
+                return
+        event.accept()
+
+    def createPopupMenu(self):
+        """No right-click menu on the menu bar or toolbar area.
+
+        Qt's default lists the toolbar's own visibility toggle, which would
+        show it on the home page and bypass View > Show toolbar.
+        """
+        return None
+
+    def _sync_toolbar(self):
+        """Show the toolbar only over a document, and only if the user wants it."""
+        has_document = self.viewer.current_tab_index >= 0
+        self._toolbar.setVisible(has_document and self._show_toolbar_act.isChecked())
+        # On the home page there is no toolbar to show, so the toggle would
+        # appear to do nothing.
+        self._show_toolbar_act.setEnabled(has_document)
+
+    def _on_toolbar_toggled(self, checked: bool):
+        QSettings("Vellum", "Vellum").setValue("showToolbar", checked)
+        self._sync_toolbar()
 
     def _refresh_ui_for_active_tab(self):
         """Sync all dependent panels (objects list, scale, origin, zoom, title, PDF nav)
-        to reflect the current tab — call after a tab switch or session load."""
+        to reflect the current tab — call after a tab switch or an undo."""
         self._rebuild_objects_list()
 
         has_document = self.viewer.current_tab_index >= 0
         self._stack.setCurrentWidget(self._workspace if has_document else self.home)
+        self._sync_toolbar()
+        self.pages_panel.sync()
 
         if not has_document:
-            self.setWindowTitle("Vellum")
             self._status_scale.setText("Scale: 1 px = 1 px")
             self._status_origin.setText("Origin: (0, 0)")
             self._status_zoom.setText("100%")
             self.set_status("")
             self._update_pdf_nav()
             return
-
-        self.setWindowTitle(f"Vellum — {self.viewer.current_tab_label()}")
 
         si = self.viewer.scale_info
         self._status_scale.setText(f"Scale: 1 px = {si.scale_factor:.6g} {si.unit}")
@@ -519,7 +565,8 @@ class MainWindow(QMainWindow):
         """Enable or disable everything that could re-enter a running job."""
         self._toolbar.setEnabled(enabled)
         self.menuBar().setEnabled(enabled)
-        self.right_panel.setEnabled(enabled)
+        self.sidebar.setEnabled(enabled)
+        self.left_sidebar.setEnabled(enabled)
         self.viewer.setEnabled(enabled)
 
     # ------------------------------------------------------------------
@@ -538,17 +585,26 @@ class MainWindow(QMainWindow):
         self.viewer.selection_changed.connect(self._on_viewer_selection_changed)
         self.viewer.delete_requested.connect(self._on_delete_selected)
 
-        self.right_panel.objects_list.itemSelectionChanged.connect(self._on_panel_selection_changed)
-        self.right_panel.objects_list.itemDoubleClicked.connect(self._on_object_double_clicked)
-        self.right_panel.objects_list.customContextMenuRequested.connect(self._on_list_context_menu)
-        self.right_panel.del_obj_btn.clicked.connect(self._on_delete_selected)
-        self.right_panel.clear_all_btn.clicked.connect(self._on_clear_all)
-        self.right_panel.export_btn.clicked.connect(self.show_export)
-        self.right_panel.move_up_btn.clicked.connect(self.viewer.move_selected_up)
-        self.right_panel.move_down_btn.clicked.connect(self.viewer.move_selected_down)
+        self.viewer.properties_requested.connect(self.show_properties)
+
+        panel = self.objects_panel
+        panel.selection_changed.connect(self._on_panel_selection_changed)
+        panel.activated.connect(self._on_object_activated)
+        panel.context_menu_requested.connect(self._on_list_context_menu)
+        panel.del_obj_btn.clicked.connect(self._on_delete_selected)
+        panel.clear_all_btn.clicked.connect(self._on_clear_all)
+        panel.export_btn.clicked.connect(self.show_export)
+        panel.move_up_btn.clicked.connect(self.viewer.move_selected_up)
+        panel.move_down_btn.clicked.connect(self.viewer.move_selected_down)
 
         self.viewer.tab_changed.connect(self._on_tab_changed)
         self.viewer.tab_close_requested.connect(self._on_tab_close_requested)
+        self.viewer.tab_menu_requested.connect(self._on_tab_menu)
+
+        self.viewer.pages_changed.connect(self.pages_panel.rebuild)
+        self.pages_panel.page_activated.connect(self._go_to_page)
+        self.pages_panel.pages_dropped.connect(self._on_pages_dropped)
+        self.pages_panel.context_menu_requested.connect(self._on_pages_context_menu)
 
     # ------------------------------------------------------------------
     # Slots
@@ -592,59 +648,72 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _rebuild_objects_list(self):
-        self._syncing_selection = True
-        self.right_panel.objects_list.clear()
-        for obj in self.viewer.objects:
-            item = QListWidgetItem(icons.kind_icon(obj.kind),
-                                   self._object_list_label(obj))
-            self.right_panel.objects_list.addItem(item)
-        ly.list_item_tooltips(self.right_panel.objects_list)
-        for i in self.viewer._selection:
-            item = self.right_panel.objects_list.item(i)
-            if item:
-                item.setSelected(True)
-        self._syncing_selection = False
-        self.right_panel.set_object_count(len(self.viewer.objects))
+        panel = self.objects_panel
+        panel.set_objects(self.viewer.objects, self._object_value)
+        panel.select_indices(sorted(self.viewer._selection))
         self._refresh_action_state()
+        self.properties_panel.sync()
+        self._refresh_title()
+
+    def _refresh_title(self):
+        """Name the document in the window title and its tab, marked with *
+        while it has changes not yet saved into its PDF."""
+        self.document_panel.refresh()
+        idx = self.viewer.current_tab_index
+        if idx < 0:
+            self.setWindowTitle("Vellum")
+            return
+        self.viewer.refresh_tab_label(idx)
+        star = " *" if self.viewer.tab_is_modified(idx) else ""
+        self.setWindowTitle(f"Vellum — {self.viewer.current_tab_label()}{star}")
 
     def _refresh_action_state(self):
         """Keep the objects column and the tool palette honest about what applies."""
         has_objects = bool(self.viewer.objects)
-        self.right_panel.set_action_state(has_objects,
-                                          bool(self.viewer._selection))
+        self.objects_panel.set_action_state(has_objects,
+                                            bool(self.viewer._selection))
         # Every measurement tool needs a document to draw on. Without one they
         # would stay clickable and do nothing.
         has_document = self.viewer.current_tab_index >= 0
         for action in self._tool_actions.values():
             action.setEnabled(has_document)
 
-    def _object_list_label(self, obj: DiagramObject) -> str:
-        # Points show their world coordinates; everything else uses the model's
-        # own label (which already lists all of an object's measurements).
+    def _object_value(self, obj: DiagramObject) -> str:
+        """The objects table's Value: a point's world coordinates, else the
+        object's own value label."""
         if obj.kind == "point" and obj.points:
-            name = obj.name if obj.name else "Point"
             wx, wy = self.viewer.img_to_world(QPointF(*obj.points[0]))
-            return f"{name}  ({wx:.4f}, {wy:.4f})"
-        return obj.list_label()
+            return f"({wx:.4f}, {wy:.4f})"
+        return obj.value_label()
 
     # ------------------------------------------------------------------
-    # Right-panel list context menu
+    # Objects table context menu
     # ------------------------------------------------------------------
 
-    def _on_list_context_menu(self, pos):
-        item = self.right_panel.objects_list.itemAt(pos)
+    def _on_list_context_menu(self, global_pos):
+        idx = self.objects_panel.index_at(global_pos)
+        if idx >= 0 and idx not in self.viewer._selection:
+            self.viewer.set_selection([idx])
+            self.objects_panel.select_indices([idx])
+            self._on_selection_updated()
+
         menu = QMenu(self)
-
-        if item is not None:
-            idx = self.right_panel.objects_list.row(item)
-            if idx not in self.viewer._selection:
-                self.viewer.set_selection([idx])
-                self.selection_changed_via_panel(idx)
-            menu.addAction("Edit…", lambda: self.viewer.open_edit_dialog_for(idx))
-            menu.addAction("Copy coordinates", lambda: self.viewer._copy_coordinates(idx))
+        sel = sorted(self.viewer._selection)
+        if len(sel) == 1:
+            menu.addAction("Properties", self.show_properties)
+            menu.addAction("Copy coordinates", lambda: self.viewer._copy_coordinates(sel[0]))
+            menu.addSeparator()
+        if sel:
+            self.viewer.add_format_actions(menu, sel)
+            menu.addSeparator()
+            self.viewer.add_lock_actions(menu, sel)
+            objects = self.viewer.objects
+            if any(not objects[i].hidden for i in sel):
+                menu.addAction("Hide", lambda: self.viewer.set_hidden(sel, True))
+            if any(objects[i].hidden for i in sel):
+                menu.addAction("Show", lambda: self.viewer.set_hidden(sel, False))
             menu.addSeparator()
 
-        sel = sorted(self.viewer._selection)
         copy_a = menu.addAction("Copy", self.viewer.copy_selection)
         paste_a = menu.addAction("Paste", lambda: self.viewer.paste())
         dup_a = menu.addAction("Duplicate", lambda: self.viewer.duplicate_selection())
@@ -652,63 +721,44 @@ class MainWindow(QMainWindow):
         paste_a.setEnabled(bool(self.viewer._clipboard))
         dup_a.setEnabled(bool(sel))
 
-        if item is not None:
+        if sel:
             menu.addSeparator()
-            menu.addAction("Delete", lambda: self._delete_single(
-                self.right_panel.objects_list.row(item)))
+            menu.addAction("Delete", self._on_delete_selected)
 
-        menu.exec(self.right_panel.objects_list.mapToGlobal(pos))
-
-    def selection_changed_via_panel(self, idx: int):
-        """Sync right-panel list selection to a single row (used by context menu)."""
-        self._syncing_selection = True
-        self.right_panel.objects_list.clearSelection()
-        item = self.right_panel.objects_list.item(idx)
-        if item:
-            item.setSelected(True)
-        self._syncing_selection = False
-        self.viewer.update()
-
-    def _delete_single(self, idx: int):
-        reply = QMessageBox.question(
-            self, "Delete object", "Delete this object?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.viewer.set_selection([idx])
-            self.viewer.delete_selected()
+        menu.exec(global_pos)
 
     # ------------------------------------------------------------------
-    # Selection sync (two-way, guarded by _syncing_selection)
+    # Selection sync between the canvas and the objects table
     # ------------------------------------------------------------------
+
+    def _on_selection_updated(self):
+        self._refresh_action_state()
+        self.properties_panel.sync()
 
     @Slot(list)
     def _on_viewer_selection_changed(self, indices: list):
-        if self._syncing_selection:
-            return
-        self._syncing_selection = True
-        self.right_panel.objects_list.clearSelection()
-        for i in indices:
-            item = self.right_panel.objects_list.item(i)
-            if item:
-                item.setSelected(True)
-        self._syncing_selection = False
-        self._refresh_action_state()
+        self.objects_panel.select_indices(indices)
+        self._on_selection_updated()
 
     def _on_panel_selection_changed(self):
-        if self._syncing_selection:
-            return
-        rows = [self.right_panel.objects_list.row(item)
-                for item in self.right_panel.objects_list.selectedItems()]
-        self._syncing_selection = True
-        self.viewer.set_selection(rows)
-        self._syncing_selection = False
-        self._refresh_action_state()
-        self.viewer.update()
+        self.viewer.set_selection(self.objects_panel.selected_indices())
+        self._on_selection_updated()
 
-    def _on_object_double_clicked(self, item):
-        idx = self.right_panel.objects_list.row(item)
-        self.viewer.open_edit_dialog_for(idx)
+    def _on_object_activated(self, idx: int):
+        if self.viewer._selection != {idx}:
+            self.viewer.set_selection([idx])
+            self.objects_panel.select_indices([idx])
+            self._on_selection_updated()
+        self.show_properties()
+
+    def show_properties(self):
+        self.sidebar.show_page("properties")
+
+    def show_search(self):
+        if self.viewer.current_tab_index < 0:
+            return
+        self.sidebar.show_page("search")
+        self.search_panel.focus_query()
 
     # ------------------------------------------------------------------
     # Delete / Clear
@@ -720,7 +770,7 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self, "Delete objects",
-            f"Delete {n} selected object{'s' if n > 1 else ''}?\nThis can be undone with Ctrl+Z.",
+            f"Delete {n} selected object{'s' if n > 1 else ''}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
         )
         if reply == QMessageBox.StandardButton.Yes:
@@ -732,7 +782,7 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self, "Clear all",
-            f"Delete all {n} object{'s' if n > 1 else ''}?\nThis can be undone with Ctrl+Z.",
+            f"Delete all {n} object{'s' if n > 1 else ''}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
         )
         if reply == QMessageBox.StandardButton.Yes:
@@ -742,6 +792,10 @@ class MainWindow(QMainWindow):
     # Page navigation
     # ------------------------------------------------------------------
 
+    def _go_to_page(self, index: int):
+        self.viewer.go_to_page(index)
+        self._update_pdf_nav()
+
     def _go_prev_page(self):
         self.viewer.go_to_page(self.viewer.current_page - 1)
         self._update_pdf_nav()
@@ -749,6 +803,215 @@ class MainWindow(QMainWindow):
     def _go_next_page(self):
         self.viewer.go_to_page(self.viewer.current_page + 1)
         self._update_pdf_nav()
+
+    # ------------------------------------------------------------------
+    # Page commands (the Pages panel's context menu)
+    # ------------------------------------------------------------------
+
+    def _on_pages_context_menu(self, global_pos):
+        if self.viewer.current_document() is None:
+            return
+        rows = self.pages_panel.selected_pages()
+        count = self.viewer.pdf_page_count
+        what = "page" if len(rows) == 1 else f"{len(rows)} pages"
+        # A PDF must keep at least one page.
+        removable = bool(rows) and len(rows) < count
+
+        menu = QMenu(self)
+        menu.addAction(f"Cut {what}", lambda: self._cut_pages(rows)).setEnabled(removable)
+        menu.addAction(f"Copy {what}", lambda: self._copy_pages(rows)).setEnabled(bool(rows))
+        paste = menu.addAction("Paste after", lambda: self._paste_pages(rows))
+        paste.setEnabled(bool(self._page_clipboard))
+        menu.addAction(f"Delete {what}…", lambda: self._delete_pages(rows)).setEnabled(removable)
+        menu.addSeparator()
+        insert = menu.addMenu("Insert after")
+        insert.addAction("Blank page", lambda: self._insert_blank_page(rows))
+        insert.addAction("Pages from file…", lambda: self._insert_pages_from_file(rows))
+        menu.addSeparator()
+        menu.addAction(f"Extract {what} to new tab",
+                       lambda: self._extract_pages(rows)).setEnabled(bool(rows))
+        menu.addAction(f"Export {what}…", lambda: self._export_pages(rows)).setEnabled(bool(rows))
+        menu.addSeparator()
+        menu.addAction("Rename page label…",
+                       lambda: self._rename_page_label(rows[0])).setEnabled(len(rows) == 1)
+        menu.addAction("Reset page numbering", self._reset_page_numbering)
+        menu.exec(global_pos)
+
+    def _on_pages_dropped(self, rows: list, gap: int):
+        order = pages.moved_order(self.viewer.pdf_page_count, rows, gap)
+        if order == list(range(len(order))):
+            return
+        self.viewer.rearrange_pages(order)
+        n = len(rows)
+        self.set_status(f"Moved {n} page{'s' if n != 1 else ''}")
+
+    def _pages_pdf(self, rows: list) -> tuple[bytes, list]:
+        """Pages `rows` of the active document, with their markups written
+        in as annotations, as a PDF of their own. Also returns any warnings
+        from writing the markups."""
+        v = self.viewer
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            sub = fitz.open("pdf", v.current_tab_pdf_bytes())
+            carried = page_labels.read(sub)
+            sub.select(rows)
+            page_labels.write(sub, [carried[i] for i in rows])
+            new_index = {old: new for new, old in enumerate(rows)}
+            markups = [replace(m, index=new_index[m.index])
+                       for m in v.export_pages() if m.index in new_index]
+            data, report = export_pdf_bytes(sub.tobytes(), markups, v.current_tab_dpi(),
+                                            v.export_style(), self._font_resolver())
+            sub.close()
+        finally:
+            QApplication.restoreOverrideCursor()
+        return data, report.warnings
+
+    def _copy_pages(self, rows: list) -> bool:
+        try:
+            self._page_clipboard, warnings = self._pages_pdf(rows)
+        except Exception as e:
+            QMessageBox.critical(self, "Copy pages", f"Could not copy the pages.\n\n{e}")
+            return False
+        if warnings:
+            QMessageBox.warning(self, "Copy pages", "\n".join(warnings))
+        n = len(rows)
+        self.set_status(f"Copied {n} page{'s' if n != 1 else ''}")
+        return True
+
+    def _cut_pages(self, rows: list):
+        if self._copy_pages(rows):
+            self.viewer.rearrange_pages(
+                [i for i in range(self.viewer.pdf_page_count) if i not in set(rows)])
+            n = len(rows)
+            self.set_status(f"Cut {n} page{'s' if n != 1 else ''}")
+
+    def _paste_pages(self, rows: list):
+        if not self._page_clipboard:
+            return
+        self._insert_document(fitz.open("pdf", self._page_clipboard), rows, "Pasted")
+
+    def _insert_document(self, src, rows: list, verb: str):
+        """Insert the pages of `src` after the last of pages `rows`, or at
+        the end if none is selected."""
+        at = rows[-1] + 1 if rows else self.viewer.pdf_page_count
+        n = len(src)
+        self.viewer.insert_pages(src, at)
+        src.close()
+        where = f"after page {at}" if at else "at the start"
+        self.set_status(f"{verb} {n} page{'s' if n != 1 else ''} {where}")
+
+    def _delete_pages(self, rows: list):
+        n = len(rows)
+        buttons = QMessageBox.StandardButton
+        reply = QMessageBox.question(
+            self, "Delete pages",
+            f"Delete {n} page{'s' if n != 1 else ''}? This cannot be undone.",
+            buttons.Yes | buttons.Cancel, buttons.Cancel)
+        if reply != buttons.Yes:
+            return
+        self.viewer.rearrange_pages(
+            [i for i in range(self.viewer.pdf_page_count) if i not in set(rows)])
+        self.set_status(f"Deleted {n} page{'s' if n != 1 else ''}")
+
+    def _insert_blank_page(self, rows: list):
+        """A blank page the size of the page it follows."""
+        doc = self.viewer.current_document()
+        ref = doc[rows[-1] if rows else len(doc) - 1].rect
+        src = fitz.open()
+        src.new_page(width=ref.width, height=ref.height)
+        self._insert_document(src, rows, "Inserted")
+
+    def _insert_pages_from_file(self, rows: list):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Insert pages from", self._last_open_dir,
+            "Images & PDF (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.pdf);;All Files (*)",
+        )
+        if not path:
+            return
+        p = Path(path)
+        is_pdf = p.suffix.lower() == ".pdf"
+        try:
+            src = (fitz.open("pdf", p.read_bytes()) if is_pdf
+                   else pages.image_pdf(path, self.viewer.current_tab_dpi()))
+        except (OSError, RuntimeError, ValueError, fitz.mupdf.FzErrorBase) as e:
+            what = "a PDF" if is_pdf else "an image"
+            QMessageBox.warning(self, "Insert pages",
+                                f"{p.name} could not be read as {what}.\n\n{e}")
+            return
+        self._last_open_dir = str(p.parent)
+        self._insert_document(src, rows, "Inserted")
+
+    def _pages_name(self, rows: list) -> str:
+        """The active document's name with the pages `rows` cover."""
+        base = os.path.splitext(self.viewer.current_tab_label())[0]
+        first, last = rows[0] + 1, rows[-1] + 1
+        if len(rows) == 1:
+            return f"{base} page {first}"
+        if rows == list(range(rows[0], rows[-1] + 1)):
+            return f"{base} pages {first}-{last}"
+        return f"{base} pages {first}-{last} (part)"
+
+    def _extract_pages(self, rows: list):
+        try:
+            data, warnings = self._pages_pdf(rows)
+        except Exception as e:
+            QMessageBox.critical(self, "Extract pages", f"Could not extract the pages.\n\n{e}")
+            return
+        name = self._pages_name(rows)
+        if self.viewer.open_document(fitz.open("pdf", data), self.viewer.current_tab_dpi(),
+                                     title=name) < 0:
+            QMessageBox.warning(self, "Extract pages", "Could not show the extracted pages.")
+            return
+        self._refresh_ui_for_active_tab()
+        if warnings:
+            QMessageBox.warning(self, "Extract pages", "\n".join(warnings))
+        self.set_status(f"Extracted to a new tab: {name}")
+
+    def _export_pages(self, rows: list):
+        folder = (os.path.dirname(self.viewer.current_tab_file_path())
+                  or self._last_open_dir)
+        start = os.path.join(folder, f"{self._pages_name(rows)}.pdf")
+        path, _ = QFileDialog.getSaveFileName(self, "Export pages as PDF", start,
+                                              "PDF Files (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            data, warnings = self._pages_pdf(rows)
+            Path(path).write_bytes(data)
+        except Exception as e:
+            QMessageBox.critical(self, "Export pages", f"Could not export to:\n{path}\n\n{e}")
+            return
+        if warnings:
+            QMessageBox.warning(self, "Export pages", "\n".join(warnings))
+        n = len(rows)
+        self.set_status(f"Exported {n} page{'s' if n != 1 else ''} to {path}")
+
+    def _rename_page_label(self, row: int):
+        current = self.viewer.page_labels()[row]
+        text, ok = QInputDialog.getText(
+            self, "Rename page label", f"Label for page {row + 1}:",
+            text=current)
+        if not ok:
+            return
+        self.viewer.set_page_label(row, text.strip() or None)
+        self.set_status(f"Page {row + 1} labelled “{self.viewer.page_labels()[row]}”")
+
+    def _reset_page_numbering(self):
+        labels = self.viewer.page_labels()
+        if labels == [str(i + 1) for i in range(len(labels))]:
+            return
+        buttons = QMessageBox.StandardButton
+        reply = QMessageBox.question(
+            self, "Reset page numbering",
+            "Number the pages 1, 2, 3… by position? This cannot be undone.",
+            buttons.Yes | buttons.Cancel, buttons.Cancel)
+        if reply != buttons.Yes:
+            return
+        self.viewer.reset_page_labels()
+        self.set_status("Pages numbered 1 to "
+                        f"{self.viewer.pdf_page_count} by position")
 
     # ------------------------------------------------------------------
     # File operations
@@ -762,7 +1025,7 @@ class MainWindow(QMainWindow):
             return
         w_px, h_px = dlg.pixel_size()
         doc = pages.blank_pdf(w_px, h_px, dlg.dpi())
-        if self.viewer.open_blank_tab(doc, dlg.dpi(), dlg.page_name()) < 0:
+        if self.viewer.open_document(doc, dlg.dpi(), title=dlg.page_name()) < 0:
             QMessageBox.warning(self, "New page", "Could not create the blank page.")
             return
         self._untitled_count += 1
@@ -787,51 +1050,68 @@ class MainWindow(QMainWindow):
             self._pdf_page_lbl.setText(f"{self.viewer.current_page + 1} / {count}")
 
     # ------------------------------------------------------------------
-    # Session
+    # Saving: the markups go into the PDF itself
     # ------------------------------------------------------------------
 
-    def save_session(self):
-        current = self.viewer.current_tab_session_path()
-        if current and os.path.exists(current):
-            self._do_save_session(current)
-        else:
-            self.save_session_as()
-
-    def save_session_as(self):
+    def save(self) -> bool:
+        """Save the markups into the document's PDF. A document with no PDF
+        of its own yet (a blank page, an opened image) asks where to put
+        one. True if it was saved."""
         if self.viewer.current_tab_index < 0:
-            QMessageBox.information(
-                self, "Save session", "Open an image or PDF first.",
-            )
-            return
-        start_dir = self.viewer.current_tab_session_path() or ""
-        path, _ = QFileDialog.getSaveFileName(self, "Save session as", start_dir, "JSON Files (*.json)")
+            return False
+        path = self.viewer.current_tab_file_path()
         if not path:
-            return
-        self._do_save_session(path)
+            return self.save_as()
+        return self._write_pdf(path)
 
-    def _do_save_session(self, path: str):
+    def save_as(self) -> bool:
+        """Save the document and its markups as a new PDF, which the tab then
+        saves to. True if it was saved."""
         if self.viewer.current_tab_index < 0:
-            return
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.viewer.session_data(), f, indent=2)
-        except OSError as e:
-            QMessageBox.critical(self, "Save session", f"Could not save session:\n{e}")
-            return
-        self.viewer.set_current_tab_session_path(path)
-        self._remember_file_session_link(self.viewer.current_tab_file_path(), path)
-        self.set_status(f"Session saved to {path}")
-        if path in self._recent_sessions:
-            self._recent_sessions.remove(path)
-        self._recent_sessions.insert(0, path)
-        self._recent_sessions = self._recent_sessions[:10]
-        self._save_recent_sessions()
-        self._update_recent_session_menu()
+            return False
+        start = (self.viewer.current_tab_file_path()
+                 or self.viewer.current_tab_suggested_path()
+                 or os.path.join(self._last_open_dir, f"{self.viewer.current_tab_label()}.pdf"))
+        path, _ = QFileDialog.getSaveFileName(self, "Save as PDF", start, "PDF Files (*.pdf)")
+        if not path:
+            return False
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        return self._write_pdf(path)
 
-    def load_session(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load session", "", "JSON Files (*.json)")
-        if path:
-            self._do_load_session(path)
+    def _write_pdf(self, path: str) -> bool:
+        """Write the active document with its markups as native PDF
+        annotations to `path`, which Bluebeam, Acrobat and other editors can
+        edit. True on success."""
+        # Writing runs on the UI thread, so everything that could start a
+        # second save or change the objects mid-write is disabled meanwhile.
+        self._set_inputs_enabled(False)
+        self.set_busy(True, "Saving…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        report = error = None
+        try:
+            report = export_pdf(self.viewer.current_tab_pdf_bytes(), path,
+                                self.viewer.export_pages(), self.viewer.current_tab_dpi(),
+                                self.viewer.export_style(), self._font_resolver())
+        except Exception as e:
+            error = e
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._set_inputs_enabled(True)
+        if error is not None:
+            self.set_busy(False, "Save failed")
+            QMessageBox.critical(self, "Save", f"Could not save to:\n{path}\n\n{error}")
+            return False
+        self.viewer.mark_current_tab_saved(path)
+        self._last_open_dir = os.path.dirname(path)
+        self._remember_recent(path)
+        self._refresh_title()
+        n = report.annotations
+        self.set_busy(False, f"Saved {n} markup{'s' if n != 1 else ''} to {path}")
+        if report.warnings:
+            QMessageBox.warning(self, "Save", "\n".join(report.warnings))
+        return True
 
     # ------------------------------------------------------------------
     # Export / About
@@ -871,57 +1151,6 @@ class MainWindow(QMainWindow):
                                      italic="italic" in path.stem.lower())
         return self._fonts
 
-    def export_markup_pdf(self):
-        """Write the document with its markups as native PDF annotations that
-        Bluebeam, Acrobat and other editors can edit. An image is placed on a
-        PDF page first."""
-        if self.viewer.current_tab_index < 0:
-            QMessageBox.information(self, "Export PDF", "Open an image or PDF first.")
-            return
-        source = self.viewer.current_tab_file_path()
-        if source:
-            if not os.path.isfile(source):
-                QMessageBox.information(self, "Export PDF", "The document's file is no longer on disk.")
-                return
-            base = os.path.splitext(os.path.basename(source))[0]
-            start_dir = os.path.dirname(source)
-        else:
-            # A blank page lives only in memory; export it from its own bytes.
-            source = self.viewer.current_tab_pdf_bytes()
-            base = self.viewer.current_tab_label()
-            start_dir = self._last_open_dir
-        markup = self.viewer.export_pages()
-        start = os.path.join(start_dir, f"{base} - markups.pdf")
-        path, _ = QFileDialog.getSaveFileName(self, "Export as PDF with markups", start,
-                                              "PDF Files (*.pdf)")
-        if not path:
-            return
-        if not path.lower().endswith(".pdf"):
-            path += ".pdf"
-        if isinstance(source, str) and \
-                os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(source)):
-            QMessageBox.warning(self, "Export PDF",
-                                "Choose a different file: the open document can't be overwritten.")
-            return
-        self.set_busy(True, "Exporting PDF…")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        report = error = None
-        try:
-            report = export_pdf(source, path, markup, self.viewer.current_tab_dpi(),
-                                self.viewer.export_style(), self._font_resolver())
-        except Exception as e:
-            error = e
-        finally:
-            QApplication.restoreOverrideCursor()
-        if error is not None:
-            self.set_busy(False, "Export failed")
-            QMessageBox.critical(self, "Export PDF", f"Could not export to:\n{path}\n\n{error}")
-            return
-        n = report.annotations
-        self.set_busy(False, f"Exported {n} markup{'s' if n != 1 else ''} to {path}")
-        if report.warnings:
-            QMessageBox.warning(self, "Export PDF", "\n".join(report.warnings))
-
     def snapshot_view_to_clipboard(self):
         if self.viewer.current_tab_index < 0:
             QMessageBox.information(self, "Snapshot view", "Open an image or PDF first.")
@@ -932,6 +1161,30 @@ class MainWindow(QMainWindow):
             return
         QApplication.clipboard().setPixmap(pixmap)
         self.set_status("View copied to clipboard")
+
+    def edit_grid_spacing(self):
+        settings = QSettings("Vellum", "Vellum")
+        v = self.viewer
+        if v.grid_spacing_world is not None:
+            spacing, unit = v.grid_spacing_world, GridSpacingDialog.WORLD
+        else:
+            unit = "in" if settings.value("gridUnit", "mm", type=str) == "in" else "mm"
+            spacing = v.grid_spacing_mm / (MM_PER_INCH if unit == "in" else 1.0)
+        dlg = GridSpacingDialog(spacing, unit, v.scale_info.unit, v.world_per_mm(), self)
+        if dlg.exec() != GridSpacingDialog.DialogCode.Accepted:
+            return
+        spacing, unit = dlg.values()
+        if unit == GridSpacingDialog.WORLD:
+            v.set_grid_spacing_world(spacing)
+            settings.setValue("gridSpacingWorld", spacing)
+            shown = v.scale_info.unit
+        else:
+            spacing_mm = spacing * (MM_PER_INCH if unit == "in" else 1.0)
+            v.set_grid_spacing_mm(spacing_mm)
+            settings.setValue("gridSpacingMm", spacing_mm)
+            shown = unit
+        settings.setValue("gridUnit", unit)
+        self.set_status(f"Grid spacing: {spacing:g} {shown}")
 
     def show_commands(self):
         """Every command and its shortcut, in one non-modal window."""
@@ -944,11 +1197,11 @@ class MainWindow(QMainWindow):
     def show_about(self):
         QMessageBox.about(
             self, "About Vellum",
-            "<b>Vellum v2.0</b><br>"
+            "<b>Vellum v2.1</b><br>"
             "Mark up images and PDFs: measurements, annotations and "
             "contours, to scale.<br><br>"
             "Features:<br>"
-            "• Open images (PNG, JPEG, BMP, TIFF) and multi-page PDFs<br>"
+            "• Open multi-page PDFs, and images (PNG, JPEG, BMP, TIFF) as new PDFs<br>"
             "• Start from a blank page: paper and screen presets, or any size and resolution<br>"
             "• Pan and zoom · middle-click or scroll · Zoom rectangle (Z)<br>"
             "• Set origin and scale (by distance or coordinates)<br>"
@@ -960,9 +1213,10 @@ class MainWindow(QMainWindow):
             "• Drag vertex handles directly when an object is selected<br>"
             "• Right-click a vertex to delete it · right-click an edge to insert<br>"
             "• Shift-lock to cardinal directions while measuring<br>"
+            "• Grid, and snapping to the grid, PDF content and markups<br>"
             "• Double-click to finish polygon or polyline<br>"
-            "• Undo and redo · save and load sessions · export CSV/JSON<br>"
-            "• Export as PDF with native, editable markups<br><br>"
+            "• Undo and redo · export measurements to CSV/JSON<br>"
+            "• Saves markups into the PDF as native, editable annotations<br><br>"
             "Built with PySide6 and PyMuPDF.",
         )
 

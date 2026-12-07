@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QDialog, QLineEdit, QMenu, QMenuBar
 
@@ -26,10 +27,16 @@ def menu_commands(menu_bar: QMenuBar) -> list[tuple[str, str, str]]:
     rows = []
 
     def walk(menu: QMenu, where: str):
+        # Submenus are found as the menu's children, not through
+        # QAction.menu(): in PySide6 the wrapper that call returns can delete
+        # the submenu when it is garbage collected, which took "Open recent"
+        # with it the first time this window opened.
+        subs = {m.menuAction(): m for m in
+                menu.findChildren(QMenu, options=Qt.FindChildOption.FindDirectChildrenOnly)}
         for action in menu.actions():
             if action.isSeparator() or not action.text():
                 continue
-            sub = action.menu()
+            sub = subs.get(action)
             if sub is not None:
                 if "recent" not in action.text().lower():
                     walk(sub, f"{where} › {_clean(action.text())}")
@@ -37,9 +44,8 @@ def menu_commands(menu_bar: QMenuBar) -> list[tuple[str, str, str]]:
             shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
             rows.append((_clean(action.text()), shortcut, where))
 
-    for top in menu_bar.actions():
-        if top.menu() is not None:
-            walk(top.menu(), _clean(top.text()))
+    for top in menu_bar.findChildren(QMenu, options=Qt.FindChildOption.FindDirectChildrenOnly):
+        walk(top, _clean(top.title()))
     return rows
 
 
@@ -71,7 +77,7 @@ class CommandsDialog(QDialog):
 
         self.table = ly.results_table(
             self._HEADERS,
-            empty_text="No command matches that filter. Clear it to see them all.",
+            empty_text="No matching commands",
         )
         layout.addWidget(self.table, 1)
 

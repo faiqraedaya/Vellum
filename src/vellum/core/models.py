@@ -22,6 +22,22 @@ class Point:
         return cls(d["x"], d["y"], d.get("label", ""))
 
 
+def callout_leader(points: list) -> tuple:
+    """A callout's leader as (tip, knee, end): `end` is the point on the
+    box's outline nearest the knee, so the leader stays attached when the
+    box moves or changes size. `points` is [corner, corner, tip, knee]."""
+    (ax, ay), (bx, by), tip, knee = points[:4]
+    x0, x1 = sorted((ax, bx))
+    y0, y1 = sorted((ay, by))
+    kx, ky = knee
+    cx, cy = min(max(kx, x0), x1), min(max(ky, y0), y1)
+    if x0 < kx < x1 and y0 < ky < y1:
+        # Knee inside the box: out to the nearest side.
+        d = {(x0, ky): kx - x0, (x1, ky): x1 - kx, (kx, y0): ky - y0, (kx, y1): y1 - ky}
+        cx, cy = min(d, key=d.get)
+    return list(tip), list(knee), [cx, cy]
+
+
 @dataclass
 class ScaleInfo:
     pixel_distance: float = 1.0
@@ -44,12 +60,45 @@ class ScaleInfo:
         return cls(d["pixel_distance"], d["real_distance"], d["unit"])
 
 
+# Kinds that are plain PDF markups with no measurement of their own.
+MARKUP_KINDS = ("arrow", "rectangle", "arc", "callout", "image")
+# Kinds that can be either a measurement (labelled, /Measure in the PDF) or a
+# plain markup of the same shape, chosen by DiagramObject.measured.
+MEASURABLE_KINDS = ("distance", "polyline", "polygon", "ellipse")
+
+# The name each kind goes by when it is a plain markup. They match the
+# subjects Bluebeam Revu gives the same markups, so a markup keeps its name
+# when it travels between the two.
+MARKUP_NAMES = {
+    "distance": "Line", "polyline": "PolyLine", "polygon": "Polygon",
+    "ellipse": "Ellipse", "arrow": "Arrow", "rectangle": "Rectangle",
+    "arc": "Arc", "callout": "Call-out", "image": "Image", "textbox": "Text Box",
+}
+
+# What the format painter copies: how an object looks, not where it is or
+# what it says.
+FORMAT_FIELDS = (
+    "color", "line_width", "line_style", "font_family", "font_size", "font_color",
+    "fill_color", "bold", "italic", "underline", "h_align", "v_align",
+    "opacity", "fill_opacity", "border",
+)
+
+
 @dataclass
 class DiagramObject:
-    """A persistent diagram annotation: point, distance, angle, polygon, polyline,
-    ellipse, text box, or a risk contour (polyline_contour / point_contour)."""
+    """A persistent diagram annotation: a measurement (point, distance, angle,
+    polygon, polyline, ellipse), a plain markup (the measurable kinds with
+    `measured` off, arrow, rectangle, arc, callout, image), a text box, or a
+    risk contour (polyline_contour / point_contour).
+
+    Points per kind, in image pixels: one for points; two end points for
+    distance and arrow; two opposite corners of the box for ellipse,
+    rectangle, arc, textbox and image; the vertices for the others. A
+    callout holds its box corners, then the leader's tip and knee.
+    """
     kind: str        # "point" | "distance" | "angle" | "polygon" | "polyline" |
-                     # "ellipse" | "textbox" | "polyline_contour" | "point_contour"
+                     # "ellipse" | "textbox" | "polyline_contour" | "point_contour" |
+                     # "arrow" | "rectangle" | "arc" | "callout" | "image"
     name: str = ""
     points: list = field(default_factory=list)   # [[x, y], ...] image coords
     unit: str = "px"
@@ -80,14 +129,64 @@ class DiagramObject:
     # Stable identity, written as the PDF annotation's /NM so an exported
     # markup can be matched back to its object after editing elsewhere.
     uid: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # Measurable kinds only: False makes it a plain markup (no label, no
+    # PDF measurement dictionary).
+    measured: bool = True
+    # Opacity of the whole markup (PDF /CA) and of its fill (Bluebeam's
+    # /FillOpacity), 0..1.
+    opacity: float = 1.0
+    fill_opacity: float = 1.0
+    # PDF line-ending names (/LE): [start, end] for an arrow, [tip] for a
+    # callout's leader. "None", "OpenArrow" or "ClosedArrow".
+    line_ends: list = field(default_factory=list)
+    # Arc: start and end of the arc in degrees, counter-clockwise as seen on
+    # screen from the box's +x axis; the arc runs counter-clockwise from
+    # start to end.
+    start_angle: float = 0.0
+    end_angle: float = 90.0
+    # Text box and callout: draw the box's border.
+    border: bool = True
+    # Image: the encoded image file (PNG or JPEG), base64.
+    image: str = ""
+    # Free-text comment carried by a markup from another editor (its PDF
+    # /Contents), kept so it survives a round trip through Vellum.
+    comment: str = ""
+    # Hidden from the canvas (still listed). Saved as the annotation's
+    # Hidden flag, so other PDF viewers do not show or print it either.
+    hidden: bool = False
+    # Locked against moving and resizing. Saved as the annotation's Locked
+    # flag, which other PDF editors honour too.
+    locked: bool = False
 
     def renew_uid(self) -> None:
         """Give a copied object an identity of its own."""
         self.uid = uuid.uuid4().hex
 
+    def format_for(self, kind: str) -> dict:
+        """This object's format, to paint onto an object of `kind`. Line
+        ends go only to the same kind: an arrow's pair of ends means nothing
+        to a callout's single one."""
+        fmt = {name: getattr(self, name) for name in FORMAT_FIELDS}
+        if kind == self.kind:
+            fmt["line_ends"] = list(self.line_ends)
+        return fmt
+
     @property
     def is_contour(self) -> bool:
         return self.kind in ("polyline_contour", "point_contour")
+
+    @property
+    def is_measurement(self) -> bool:
+        """True if the object carries a measurement label and PDF /Measure."""
+        if self.kind in MEASURABLE_KINDS:
+            return self.measured
+        return self.kind in ("point", "angle")
+
+    def default_name(self) -> str:
+        """What the object is called when it has no name of its own."""
+        if self.kind in MARKUP_NAMES and not self.is_measurement:
+            return MARKUP_NAMES[self.kind]
+        return self.kind.capitalize()
 
     def _levels_summary(self) -> str:
         n = len(self.levels)
@@ -134,21 +233,15 @@ class DiagramObject:
             return ms[0][1]
         return ", ".join(f"{lbl} {val}" for lbl, val in ms)
 
-    def list_label(self) -> str:
-        """Short label for the objects panel list.
-
-        Text only: the kind is shown by the row's icon, drawn from the app's
-        one icon family rather than by a symbol character picked from whatever
-        font happens to have one.
-        """
-        name = self.name if self.name else self.kind.capitalize()
+    def value_label(self) -> str:
+        """The object's value for the objects table: its measurements, the
+        start of its text, or its number of contour levels. Empty for a
+        point, whose coordinates depend on the page's origin and scale."""
         if self.is_contour:
-            return f"{name}: {self._levels_summary()}"
-        if self.kind == "textbox":
-            preview = self._text_preview()
-            return f"{name}: {preview}" if preview else name
-        inline = self._measure_inline()
-        return f"{name}: {inline}" if inline else name
+            return self._levels_summary()
+        if self.kind in ("textbox", "callout"):
+            return self._text_preview()
+        return self._measure_inline()
 
     def display_short(self) -> str:
         """Compact value label drawn on the canvas."""
@@ -157,13 +250,13 @@ class DiagramObject:
     def display(self) -> str:
         """Full string for export / status bar."""
         ts = f"[{self.timestamp}] " if self.timestamp else ""
-        name = self.name or self.kind.capitalize()
+        name = self.name or self.default_name()
         if self.is_contour:
             return f"{ts}{name}: {self._levels_summary()}"
         if self.kind == "point":
             c = f"({self.points[0][0]:.4f}, {self.points[0][1]:.4f})" if self.points else ""
             return f"{ts}{name} {c}".strip()
-        if self.kind == "textbox":
+        if self.kind in ("textbox", "callout"):
             return f"{ts}{name}: {self.text}".rstrip(": ")
         inline = self._measure_inline()
         return f"{ts}{name}: {inline}" if inline else f"{ts}{name}"
@@ -192,6 +285,17 @@ class DiagramObject:
             "v_align": self.v_align,
             "measures": self.measures,
             "uid": self.uid,
+            "measured": self.measured,
+            "opacity": self.opacity,
+            "fill_opacity": self.fill_opacity,
+            "line_ends": self.line_ends,
+            "start_angle": self.start_angle,
+            "end_angle": self.end_angle,
+            "border": self.border,
+            "image": self.image,
+            "comment": self.comment,
+            "hidden": self.hidden,
+            "locked": self.locked,
         }
 
     @classmethod
@@ -222,4 +326,15 @@ class DiagramObject:
             v_align=d.get("v_align", "top"),
             measures=d.get("measures", {}),
             uid=d.get("uid") or uuid.uuid4().hex,
+            measured=d.get("measured", True),
+            opacity=d.get("opacity", 1.0),
+            fill_opacity=d.get("fill_opacity", 1.0),
+            line_ends=list(d.get("line_ends", [])),
+            start_angle=d.get("start_angle", 0.0),
+            end_angle=d.get("end_angle", 90.0),
+            border=d.get("border", True),
+            image=d.get("image", ""),
+            comment=d.get("comment", ""),
+            hidden=d.get("hidden", False),
+            locked=d.get("locked", False),
         )

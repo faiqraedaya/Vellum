@@ -1,11 +1,17 @@
 """Write Vellum objects into a PDF as native, editable annotations.
 
+This is how Vellum saves: the markups live in the PDF itself, with no
+separate file beside it.
+
 Every object becomes a standard PDF markup (Line, PolyLine, Polygon, Circle,
-FreeText, Ink, Stamp) that Bluebeam Revu, Acrobat and other editors can
-select, move, restyle and delete. Measurement objects also carry the PDF
-measurement dictionary (/Measure, /IT ...Dimension), and each page carries
-its calibration as a viewport (/VP), so editors that understand PDF
-measurements see calibrated values.
+Square, FreeText, Ink, Stamp) that Bluebeam Revu, Acrobat and other editors
+can select, move, restyle and delete. Plain markups use the intents and keys
+Bluebeam Revu writes for its own (arrows /LineArrow, arcs /CircleArc with
+/Angle1 /Angle2, images /SquareImage with /Image, callouts /FreeTextCallout
+with /CL). Measurement objects also carry the PDF measurement dictionary
+(/Measure, /IT ...Dimension), and each page carries its calibration as a
+viewport (/VP), so editors that understand PDF measurements see calibrated
+values.
 
 Appearance: each annotation gets an appearance stream drawn here, in image
 pixels exactly as the viewer paints it at 100 % zoom (labels included), with
@@ -13,17 +19,24 @@ the real fonts embedded. A PDF viewer shows that appearance until the markup
 is edited, at which point the editor regenerates it from the standard keys.
 
 Round trip: each annotation's /NM is its object's uid and its full
-definition is stored as JSON under the private key /Vellum; the page's
-scale and origin are stored the same way on the page. Derived markups
-(merged contour rings, the legend) are tagged so an importer can rebuild
-them from their source objects instead of reading them back.
+definition is stored as JSON under the private key /Vellum, with a
+signature of its standard keys so pdf_import can tell whether another
+editor has changed it since; the page's scale and origin are stored the
+same way on the page. Derived markups (merged contour rings, the legend) are
+tagged so the importer rebuilds them from their source objects instead of
+reading them back. Markups the source PDF already had that Vellum imported
+are removed first, so they are not written twice.
 
 Coordinates: objects are stored in image pixels of the page rendered at
 `dpi`, as displayed (rotated, cropped). 1 px = 72 / dpi pt.
 """
+import base64
 import getpass
 import json
 import math
+import os
+import re
+import tempfile
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -31,9 +44,9 @@ import fitz
 
 from . import contours
 from .fonts import FontResolver
-from .models import DiagramObject, Point, ScaleInfo
+from .models import MARKUP_NAMES, DiagramObject, Point, ScaleInfo, callout_leader
+from .pdf_import import PRIVATE_KEY, PageCoords, signature, strip_markups
 
-PRIVATE_KEY = "Vellum"
 VIEWPORT_NAME = "Vellum"
 FORMAT_VERSION = 1
 
@@ -44,6 +57,7 @@ _DASHES = {
     "dashdot": (4, 2, 1, 2),
 }
 
+# Subjects of measurement markups. Plain markups take MARKUP_NAMES.
 _SUBJECTS = {
     "point":    "Point",
     "distance": "Length Measurement",
@@ -60,6 +74,19 @@ _DEFAULT_LINE_WIDTH = 2.0   # px, as the viewer
 _POINT_R = 5.0              # px, point marker radius
 _CONTOUR_POINT_R = 4.0      # px, point-contour skeleton marker radius
 _TEXT_PAD = (4.0, 2.0)      # px, text box inner padding (x, y)
+
+# Arrowhead proportions as Bluebeam Revu draws them, measured from its
+# appearance streams: barbs 9 line widths long at 30 degrees either side
+# of the line (a 0.5 pt arrow has 4.5 pt barbs, a 1 pt callout leader 9 pt).
+ARROW_LENGTH_PER_WIDTH = 9.0
+ARROW_HALF_ANGLE_DEG = 30.0
+
+# Base-14 font names: PDF viewers have these built in, so a text box set in
+# one needs no font file and gets no "not found" warning.
+_BASE14 = {"helvetica", "helv", "times", "times-roman", "courier"}
+
+# Segments per full turn when an arc's appearance is drawn as a polyline.
+_ARC_STEPS = 180
 
 
 @dataclass
@@ -103,6 +130,36 @@ def _rgb(hex_color: str) -> Tuple[float, float, float]:
         return tuple(int(c[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
     except ValueError:
         return (0.0, 0.0, 0.0)
+
+
+def arrowhead(tip: Tuple[float, float], tail: Tuple[float, float], width: float
+              ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """The two barb ends of an arrowhead at `tip` on the line from `tail`,
+    for a line `width` thick (ARROW_LENGTH_PER_WIDTH, ARROW_HALF_ANGLE_DEG)."""
+    dx, dy = tail[0] - tip[0], tail[1] - tip[1]
+    d = math.hypot(dx, dy) or 1.0
+    ux, uy = dx / d, dy / d
+    length = ARROW_LENGTH_PER_WIDTH * max(width, 0.5)
+    a = math.radians(ARROW_HALF_ANGLE_DEG)
+    ca, sa = math.cos(a), math.sin(a)
+    left = (tip[0] + length * (ux * ca - uy * sa), tip[1] + length * (ux * sa + uy * ca))
+    right = (tip[0] + length * (ux * ca + uy * sa), tip[1] + length * (-ux * sa + uy * ca))
+    return left, right
+
+
+def arc_points(box: Tuple[float, float, float, float], start_deg: float, end_deg: float,
+               steps_per_turn: int = _ARC_STEPS) -> List[Tuple[float, float]]:
+    """Points along the arc of the ellipse in `box` (x0, y0, x1, y1, screen
+    axes, y down) from `start_deg` counter-clockwise (as seen) to `end_deg`."""
+    x0, y0, x1, y1 = box
+    cx, cy, rx, ry = (x0 + x1) / 2, (y0 + y1) / 2, abs(x1 - x0) / 2, abs(y1 - y0) / 2
+    span = (end_deg - start_deg) % 360.0 or 360.0
+    n = max(2, math.ceil(span / 360.0 * steps_per_turn))
+    out = []
+    for i in range(n + 1):
+        t = math.radians(start_deg + span * i / n)
+        out.append((cx + rx * math.cos(t), cy - ry * math.sin(t)))
+    return out
 
 
 def _pdf_num(v: float) -> str:
@@ -170,7 +227,8 @@ class _Canvas:
     def _p(self, x: float, y: float) -> fitz.Point:
         return fitz.Point(x - self.ox, y - self.oy)
 
-    def _finish(self, shape, color, width, style, fill=None, fill_opacity=1.0, close=False):
+    def _finish(self, shape, color, width, style, fill=None, fill_opacity=1.0, close=False,
+                opacity=1.0):
         dash = _DASHES.get(style)
         dashes = None
         if dash and color is not None:
@@ -182,27 +240,64 @@ class _Canvas:
             dashes=dashes,
             closePath=close,
             fill_opacity=fill_opacity,
-            # Qt's default pen: square caps, bevel joins. Dashes keep flat
-            # caps so the pattern lengths come out as Qt draws them.
-            lineCap=0 if dash else 2,
-            lineJoin=2,
+            stroke_opacity=opacity,
+            # The PDF defaults, butt caps and mitre joins (ISO 32000-1,
+            # 8.4.1, Table 52), as Bluebeam Revu draws its markups and as
+            # the viewer's pens are set to match.
+            lineCap=0,
+            lineJoin=0,
         )
         shape.commit()
 
-    def polyline(self, pts, color, width, style="solid", closed=False, fill=None, fill_opacity=1.0):
+    def polyline(self, pts, color, width, style="solid", closed=False, fill=None, fill_opacity=1.0,
+                 opacity=1.0):
         shape = self.page.new_shape()
         shape.draw_polyline([self._p(x, y) for x, y in pts])
-        self._finish(shape, color, width, style, fill, fill_opacity, close=closed)
+        self._finish(shape, color, width, style, fill, fill_opacity, close=closed, opacity=opacity)
 
-    def ellipse(self, rect: fitz.Rect, color, width, style="solid", fill=None):
+    def ellipse(self, rect: fitz.Rect, color, width, style="solid", fill=None, fill_opacity=1.0,
+                opacity=1.0):
         shape = self.page.new_shape()
         shape.draw_oval(fitz.Rect(self._p(rect.x0, rect.y0), self._p(rect.x1, rect.y1)))
-        self._finish(shape, color, width, style, fill)
+        self._finish(shape, color, width, style, fill, fill_opacity, opacity=opacity)
 
-    def rect(self, rect: fitz.Rect, color, width, style="solid", fill=None):
+    def rect(self, rect: fitz.Rect, color, width, style="solid", fill=None, fill_opacity=1.0,
+             opacity=1.0):
         shape = self.page.new_shape()
         shape.draw_rect(fitz.Rect(self._p(rect.x0, rect.y0), self._p(rect.x1, rect.y1)))
-        self._finish(shape, color, width, style, fill)
+        self._finish(shape, color, width, style, fill, fill_opacity, opacity=opacity)
+
+    def line_end(self, kind: str, tip, tail, color, width, opacity=1.0, fill=None):
+        """An open or closed arrowhead at `tip`, Bluebeam's proportions."""
+        if kind not in ("OpenArrow", "ClosedArrow"):
+            return
+        left, right = arrowhead(tip, tail, width)
+        pts = [left, tip, right]
+        if kind == "OpenArrow":
+            self.polyline(pts, color, width, opacity=opacity)
+        else:
+            self.polyline(pts, color, width, closed=True, fill=fill or color,
+                          fill_opacity=opacity, opacity=opacity)
+
+    def image(self, rect: fitz.Rect, data: bytes, opacity: float = 1.0):
+        self.page.insert_image(
+            fitz.Rect(self._p(rect.x0, rect.y0), self._p(rect.x1, rect.y1)),
+            stream=data, keep_proportion=False)
+        if opacity < 1.0:
+            # insert_image takes no opacity, so a graphics state setting it
+            # (/ca, non-stroking alpha, is the one an image is painted with:
+            # ISO 32000-1, 11.6.4.4) goes ahead of the drawing. The opacity
+            # then sits in the appearance stream, as the other shapes' does,
+            # not only in the annotation's /CA, which some viewers ignore.
+            doc, alpha = self.page.parent, _pdf_num(opacity)
+            # insert_image leaves /Resources as an indirect object, and
+            # xref_set_key cannot follow a key path through a reference.
+            kind, val = doc.xref_get_key(self.page.xref, "Resources")
+            res, path = ((int(val.split()[0]), "ExtGState/VellumAlpha") if kind == "xref"
+                         else (self.page.xref, "Resources/ExtGState/VellumAlpha"))
+            doc.xref_set_key(res, path, f"<</CA {alpha}/ca {alpha}>>")
+            first = self.page.get_contents()[0]
+            doc.update_stream(first, b"/VellumAlpha gs\n" + doc.xref_stream(first))
 
     def disk(self, cx: float, cy: float, r: float, fill: str):
         shape = self.page.new_shape()
@@ -229,6 +324,8 @@ class _Fonts:
         self._warned: set = set()
 
     def path(self, family: str, bold: bool, italic: bool) -> Optional[str]:
+        if family.lower() in _BASE14:
+            return None
         path = self.resolver.find(family, bold, italic) if family else None
         if path is None and family and family not in self._warned:
             self._warned.add(family)
@@ -261,6 +358,29 @@ class _Fonts:
 # Exporter
 # ---------------------------------------------------------------------------
 
+def _foreign_viewports(doc: fitz.Document, page: fitz.Page) -> List[str]:
+    """The page's viewports (/VP) other than Vellum's own: another tool's
+    calibrations, which are kept."""
+    kind, val = doc.xref_get_key(page.xref, "VP")
+    if kind != "array":
+        return []
+    return [item for item in _PageWriter._split_array(val)
+            if f"/Name {fitz.get_pdf_str(VIEWPORT_NAME)}" not in item
+            and f"/Name({VIEWPORT_NAME})" not in item]
+
+
+def _remove_vellum_viewport(doc: fitz.Document, page: fitz.Page) -> None:
+    kept = _foreign_viewports(doc, page)
+    doc.xref_set_key(page.xref, "VP", "[" + "".join(kept) + "]" if kept else "null")
+
+
+def _clear_page_data(doc: fitz.Document, page: fitz.Page) -> None:
+    """Remove what an earlier save wrote on a page that now holds nothing:
+    its scale, origin and legend settings, and its calibration."""
+    doc.xref_set_key(page.xref, PRIVATE_KEY, "null")
+    _remove_vellum_viewport(doc, page)
+
+
 class _PageWriter:
     """Writes one page's markups."""
 
@@ -273,6 +393,7 @@ class _PageWriter:
         self.rot = page.rotation
         self.derot = page.derotation_matrix
         self._probe_pdf_offset()
+        self.coords = PageCoords(page, exp.dpi)
         self.calibrated = _is_calibrated(markup.scale)
         self.measure = None
         if self.calibrated:
@@ -328,21 +449,16 @@ class _PageWriter:
         }
         doc.xref_set_key(page.xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(data)))
         if not self.calibrated:
+            # A scale reset since the last save must not survive in the
+            # viewport that save wrote.
+            _remove_vellum_viewport(doc, page)
             return
-        # Keep any viewports the file already has (another tool's
-        # calibrations) except a previous Vellum one; ours goes last so it
-        # wins where they overlap.
-        kept = []
-        kind, val = doc.xref_get_key(page.xref, "VP")
-        if kind == "array":
-            for item in self._split_array(val):
-                if f"/Name {fitz.get_pdf_str(VIEWPORT_NAME)}" not in item \
-                        and f"/Name({VIEWPORT_NAME})" not in item:
-                    kept.append(item)
         full = page.rect * self.derot
         bbox = (full.x0 + self.ax, self.by - full.y1, full.x1 + self.ax, self.by - full.y0)
         vp = (f"<</Type/Viewport/BBox{_pdf_array(bbox)}"
               f"/Name {fitz.get_pdf_str(VIEWPORT_NAME)}/Measure {self.measure}>>")
+        # Ours goes last, so it wins where it overlaps another tool's.
+        kept = _foreign_viewports(doc, page)
         doc.xref_set_key(page.xref, "VP", "[" + "".join(kept) + vp + "]")
 
     @staticmethod
@@ -383,11 +499,57 @@ class _PageWriter:
         annot.set_info(title=self.exp.author, subject=subject, content=contents)
         if obj is not None:
             doc.xref_set_key(annot.xref, "NM", fitz.get_pdf_str(obj.uid))
+            if obj.opacity < 1.0:
+                doc.xref_set_key(annot.xref, "CA", _pdf_num(obj.opacity))
+            if obj.hidden:
+                # Annotation flag bit 2, Hidden (ISO 32000-1, 12.5.3, Table 165).
+                annot.set_flags(annot.flags | fitz.PDF_ANNOT_IS_HIDDEN)
+            if obj.locked:
+                # Annotation flag bit 8, Locked (ISO 32000-1, 12.5.3, Table 165).
+                annot.set_flags(annot.flags | fitz.PDF_ANNOT_IS_LOCKED)
         doc.xref_set_key(annot.xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(private)))
+        # Sealed with a signature once the appearance has set /Rect.
+        self.exp.private.append((annot.xref, private))
         if measured and self.calibrated:
             if intent:
                 doc.xref_set_key(annot.xref, "IT", f"/{intent}")
             doc.xref_set_key(annot.xref, "Measure", self.measure)
+
+    @staticmethod
+    def _subject(obj: DiagramObject) -> str:
+        if obj.name:
+            return obj.name
+        if not obj.is_measurement and obj.kind in MARKUP_NAMES:
+            return MARKUP_NAMES[obj.kind]
+        return _SUBJECTS[obj.kind]
+
+    @staticmethod
+    def _contents(obj: DiagramObject) -> str:
+        if obj.is_measurement:
+            return obj._measure_inline() or obj.name
+        return obj.comment or obj.name
+
+    def _fill(self, obj: DiagramObject, color: str) -> Tuple[Optional[str], float]:
+        """(fill colour, fill opacity) of a closed shape: its own fill if it
+        has one, else the viewer's tint for an area measurement (stroke
+        colour at alpha 40/255), else none."""
+        if obj.fill_color:
+            return obj.fill_color, obj.fill_opacity
+        if obj.kind == "polygon" and obj.is_measurement:
+            return color, 40 / 255
+        return None, 0.0
+
+    def _set_fill(self, annot, obj: DiagramObject):
+        """/C, and /IC for an own fill with Bluebeam's /FillOpacity when it
+        is not opaque. The measurement tint stays in the appearance only:
+        /IC has no opacity of its own, and an editor redrawing it would
+        paint it solid."""
+        if obj.fill_color:
+            annot.set_colors(stroke=_rgb(self._color(obj)), fill=_rgb(obj.fill_color))
+            if obj.fill_opacity < 1.0:
+                self.doc.xref_set_key(annot.xref, "FillOpacity", _pdf_num(obj.fill_opacity))
+        else:
+            annot.set_colors(stroke=_rgb(self._color(obj)))
 
     def _border(self, annot, obj: DiagramObject, width_px: float):
         w = width_px * self.k
@@ -402,11 +564,12 @@ class _PageWriter:
             self.doc.xref_set_key(annot.xref, "BS/S", "/D")
 
     def _appearance(self, annot, vrect: fitz.Rect, draw: Callable[[_Canvas], None],
-                    inner: Optional[fitz.Rect] = None):
+                    inner: Optional[fitz.Rect] = None, post: Optional[Callable[[int], None]] = None):
         """Replace `annot`'s appearance with `draw`'s output over `vrect`
         (image px), and size the annotation to it. `inner`, for Circle /
         Square / FreeText, is the shape's own box, recorded as /RD so an
-        editor regenerating the appearance draws the shape where it was."""
+        editor regenerating the appearance draws the shape where it was.
+        `post` runs with the appearance stream's xref once it exists."""
         exp = self.exp
         vrect = fitz.Rect(vrect)
         vrect.x0, vrect.y0 = math.floor(vrect.x0), math.floor(vrect.y0)
@@ -419,11 +582,14 @@ class _PageWriter:
         rd = None
         if inner is not None:
             i = self.pdf_rect(inner)
+            # In rectangle order, [left bottom right top]: see
+            # pdf_import._inner_rect for why not the order the standard lists.
             rd = tuple(max(0.0, v) for v in
-                       (i[0] - outer[0], outer[3] - i[3], outer[2] - i[2], i[1] - outer[1]))
+                       (i[0] - outer[0], i[1] - outer[1], outer[2] - i[2], outer[3] - i[3]))
         # The appearance stream is built later, in one batch: adding pages to
         # the document invalidates the Page handles still being written to.
-        exp.jobs.append((annot.xref, scratch.number, self.unrot_rect(vrect), self.rot, outer, rd))
+        exp.jobs.append((annot.xref, scratch.number, self.unrot_rect(vrect), self.rot, outer, rd,
+                         post))
         self.exp.report.annotations += 1
 
     # -- labels --------------------------------------------------------------
@@ -473,6 +639,11 @@ class _PageWriter:
             "polyline": self._polyline,
             "ellipse": self._ellipse,
             "textbox": self._textbox,
+            "callout": self._callout,
+            "arrow": self._arrow,
+            "rectangle": self._rectangle,
+            "arc": self._arc,
+            "image": self._image,
             "polyline_contour": self._contour_source,
             "point_contour": self._contour_source,
         }.get(obj.kind)
@@ -480,31 +651,36 @@ class _PageWriter:
             writer(idx, obj)
 
     def _private(self, obj: DiagramObject) -> dict:
-        return {"version": FORMAT_VERSION, "object": obj.to_dict()}
+        d = obj.to_dict()
+        # The image itself is in the PDF already, as the markup's /Image.
+        d["image"] = ""
+        return {"version": FORMAT_VERSION, "object": d}
 
-    def _stroked(self, idx, obj, annot, pts, closed, fallback, anchor, intent,
-                 fill_opacity=0.0):
+    def _stroked(self, idx, obj, annot, pts, closed, fallback, anchor, intent):
         """Shared tail for the vertex-based markups (line, polyline, polygon,
         angle): colours, border, keys and an appearance of stroke + label."""
         color, w = self._color(obj), self._width(obj)
-        annot.set_colors(stroke=_rgb(color))
+        measured = obj.is_measurement
+        fill, fill_alpha = self._fill(obj, color) if closed else (None, 0.0)
+        self._set_fill(annot, obj)
         self._border(annot, obj, w)
         annot.update()
-        lines = self._label_lines(obj, fallback)
-        self._common(annot, obj, obj.name or _SUBJECTS[obj.kind],
-                     obj._measure_inline() or obj.name, self._private(obj),
-                     measured=True, intent=intent)
-        if intent == "LineDimension" and self.calibrated:
+        lines = self._label_lines(obj, fallback) if measured else []
+        self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj),
+                     measured=measured, intent=intent)
+        if measured and intent == "LineDimension" and self.calibrated:
             self.doc.xref_set_key(annot.xref, "Cap", "true")
             self.doc.xref_set_key(annot.xref, "CP", "/Top")
         vrect = self._bounds(pts) + (-w, -w, w, w)
         ax, ay = anchor
-        vrect |= self._text_block_rect(ax, ay, lines)
+        if lines:
+            vrect |= self._text_block_rect(ax, ay, lines)
 
         def draw(c: _Canvas):
             c.polyline(pts, color, w, obj.line_style, closed=closed,
-                       fill=color if fill_opacity else None, fill_opacity=fill_opacity)
-            self._draw_text_block(c, ax, ay, lines, color)
+                       fill=fill, fill_opacity=fill_alpha, opacity=obj.opacity)
+            if lines:
+                self._draw_text_block(c, ax, ay, lines, color)
         self._appearance(annot, vrect, draw)
 
     def _distance(self, idx, obj):
@@ -537,13 +713,82 @@ class _PageWriter:
         annot = self.page.add_polygon_annot([self.unrot(*p) for p in obj.points])
         cx = sum(p[0] for p in obj.points) / len(obj.points)
         cy = sum(p[1] for p in obj.points) / len(obj.points)
-        # The viewer fills polygons with the stroke colour at alpha 40/255.
-        # Only the appearance carries that tint: /IC has no opacity of its own,
-        # and an editor regenerating the markup would paint it solid.
         self._stroked(idx, obj, annot, obj.points, True, "Polygon", (cx + 5, cy),
-                      "PolygonDimension", fill_opacity=40 / 255)
+                      "PolygonDimension")
 
     def _ellipse(self, idx, obj):
+        if len(obj.points) < 2:
+            return
+        box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
+        color, w = self._color(obj), self._width(obj)
+        measured = obj.is_measurement
+        fill, fill_alpha = self._fill(obj, color)
+        inner = box + (-w / 2, -w / 2, w / 2, w / 2)
+        annot = self.page.add_circle_annot(self.unrot_rect(inner))
+        self._set_fill(annot, obj)
+        self._border(annot, obj, w)
+        annot.update()
+        self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj),
+                     measured=measured)
+        lines = self._label_lines(obj, "Ellipse") if measured else []
+        ax, ay = (box.x0 + box.x1) / 2 + 5, box.y0 - 5
+        guide = self.exp.style.guide_color
+        vrect = box + (-w, -w, w, w)
+        if lines:
+            vrect |= self._text_block_rect(ax, ay, lines)
+
+        def draw(c: _Canvas):
+            if measured:
+                c.rect(box, guide, 1, "dashed")      # the viewer's thin bounding box
+            c.ellipse(box, color, w, obj.line_style, fill=fill, fill_opacity=fill_alpha,
+                      opacity=obj.opacity)
+            if lines:
+                self._draw_text_block(c, ax, ay, lines, color)
+        self._appearance(annot, vrect, draw, inner=inner)
+
+    def _arrow(self, idx, obj):
+        if len(obj.points) < 2:
+            return
+        p0, p1 = (tuple(p) for p in obj.points[:2])
+        color, w = self._color(obj), self._width(obj)
+        ends = (list(obj.line_ends) + ["None", "None"])[:2]
+        annot = self.page.add_line_annot(self.unrot(*p0), self.unrot(*p1))
+        # A closed arrowhead is filled with /IC; Bluebeam fills it with the
+        # line colour.
+        annot.set_colors(stroke=_rgb(color), fill=_rgb(obj.fill_color or color))
+        self._border(annot, obj, w)
+        annot.update()
+        self.doc.xref_set_key(annot.xref, "LE", "[" + " ".join(f"/{e}" for e in ends) + "]")
+        self.doc.xref_set_key(annot.xref, "IT", "/LineArrow")
+        self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj))
+        head = ARROW_LENGTH_PER_WIDTH * w
+        vrect = self._bounds([p0, p1]) + (-head, -head, head, head)
+
+        def draw(c: _Canvas):
+            c.polyline([p0, p1], color, w, obj.line_style, opacity=obj.opacity)
+            c.line_end(ends[0], p0, p1, color, w, obj.opacity, obj.fill_color or None)
+            c.line_end(ends[1], p1, p0, color, w, obj.opacity, obj.fill_color or None)
+        self._appearance(annot, vrect, draw)
+
+    def _rectangle(self, idx, obj):
+        if len(obj.points) < 2:
+            return
+        box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
+        color, w = self._color(obj), self._width(obj)
+        fill, fill_alpha = self._fill(obj, color)
+        inner = box + (-w / 2, -w / 2, w / 2, w / 2)
+        annot = self.page.add_rect_annot(self.unrot_rect(inner))
+        self._set_fill(annot, obj)
+        self._border(annot, obj, w)
+        annot.update()
+        self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj))
+
+        def draw(c: _Canvas):
+            c.rect(box, color, w, obj.line_style, fill=fill, fill_opacity=fill_alpha,
+                   opacity=obj.opacity)
+        self._appearance(annot, inner, draw, inner=inner)
+
+    def _arc(self, idx, obj):
         if len(obj.points) < 2:
             return
         box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
@@ -553,18 +798,42 @@ class _PageWriter:
         annot.set_colors(stroke=_rgb(color))
         self._border(annot, obj, w)
         annot.update()
-        self._common(annot, obj, obj.name or _SUBJECTS["ellipse"],
-                     obj._measure_inline() or obj.name, self._private(obj), measured=True)
-        lines = self._label_lines(obj, "Ellipse")
-        ax, ay = (box.x0 + box.x1) / 2 + 5, box.y0 - 5
-        guide = self.exp.style.guide_color
-        vrect = (box + (-w, -w, w, w)) | self._text_block_rect(ax, ay, lines)
+        a1 = self.coords.user_angle(obj.start_angle)
+        a2 = self.coords.user_angle(obj.end_angle)
+        if self.coords.mirrored:
+            a1, a2 = a2, a1
+        self.doc.xref_set_key(annot.xref, "IT", "/CircleArc")
+        self.doc.xref_set_key(annot.xref, "Angle1", _pdf_num(a1))
+        self.doc.xref_set_key(annot.xref, "Angle2", _pdf_num(a2))
+        self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj))
+        pts = arc_points((box.x0, box.y0, box.x1, box.y1), obj.start_angle, obj.end_angle)
 
         def draw(c: _Canvas):
-            c.rect(box, guide, 1, "dashed")      # the viewer's thin bounding box
-            c.ellipse(box, color, w, obj.line_style)
-            self._draw_text_block(c, ax, ay, lines, color)
-        self._appearance(annot, vrect, draw, inner=inner)
+            c.polyline(pts, color, w, obj.line_style, opacity=obj.opacity)
+        self._appearance(annot, inner, draw, inner=inner)
+
+    def _image(self, idx, obj):
+        if len(obj.points) < 2 or not obj.image:
+            return
+        box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
+        data = base64.b64decode(obj.image)
+        annot = self.page.add_rect_annot(self.unrot_rect(box))
+        annot.set_colors(stroke=_rgb(self._color(obj)))
+        annot.set_border(width=0)
+        annot.update()
+        self.doc.xref_set_key(annot.xref, "IT", "/SquareImage")
+        self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj))
+        annot_xref = annot.xref
+
+        def link_image(ap_xref: int):
+            # Bluebeam reads the picture from /Image, not from the appearance.
+            img = _find_image(self.doc, ap_xref)
+            if img:
+                self.doc.xref_set_key(annot_xref, "Image", f"{img} 0 R")
+
+        def draw(c: _Canvas):
+            c.image(box, data, obj.opacity)
+        self._appearance(annot, box, draw, inner=box, post=link_image)
 
     def _point(self, idx, obj):
         if not obj.points:
@@ -580,7 +849,7 @@ class _PageWriter:
         wx, wy = self.world(x, y)
         coords = f"({wx:.2f}, {wy:.2f})"
         label = obj.name or f"P{idx + 1}"
-        self._common(annot, obj, obj.name or _SUBJECTS["point"], f"{label} {coords}",
+        self._common(annot, obj, self._subject(obj), f"{label} {coords}",
                      self._private(obj))
         r1 = self._text_block_rect(x + 9, y - 7, [label])
         r2 = self._text_block_rect(x + 9, y + 6, [coords])
@@ -635,15 +904,54 @@ class _PageWriter:
     def _textbox(self, idx, obj):
         if len(obj.points) < 2:
             return
-        exp = self.exp
         box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
-        border, w = self._color(obj), self._width(obj)
+        annot, draw_box = self._free_text(obj, box)
+        # No callout: PyMuPDF writes a default /CL that editors would draw.
+        self.doc.xref_set_key(annot.xref, "CL", "null")
+        self.doc.xref_set_key(annot.xref, "IT", "/FreeText")
+        w = self._width(obj) if obj.border else 0.0
+        vrect = box + (-w / 2, -w / 2, w / 2, w / 2)
+        self._appearance(annot, vrect, draw_box, inner=vrect)
+
+    def _callout(self, idx, obj):
+        if len(obj.points) < 4:
+            return
+        box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
+        tip, knee, end = callout_leader(obj.points)
+        annot, draw_box = self._free_text(obj, box)
+        color = self._color(obj)
+        w = self._width(obj) if obj.border else 0.0
+        # The leader keeps a visible stroke when the box has no border, as
+        # Bluebeam draws it: border width 0, leader 1 pt.
+        lw = self._width(obj) if obj.border else 1.0 / self.k
+        tip_end = (list(obj.line_ends) or ["OpenArrow"])[0]
+        leader = [tip, knee, end] if knee != end else [tip, end]
+        self.doc.xref_set_key(annot.xref, "CL", _pdf_array(
+            [v for p in leader for v in self.to_pdf(*p)]))
+        self.doc.xref_set_key(annot.xref, "LE", f"/{tip_end}")
+        self.doc.xref_set_key(annot.xref, "IT", "/FreeTextCallout")
+        head = ARROW_LENGTH_PER_WIDTH * lw
+        inner = box + (-w / 2, -w / 2, w / 2, w / 2)
+        vrect = inner | (self._bounds(leader) + (-head, -head, head, head))
+
+        def draw(c: _Canvas):
+            draw_box(c)
+            c.polyline(leader, color, lw, opacity=obj.opacity)
+            c.line_end(tip_end, tuple(tip), tuple(leader[1]), color, lw, obj.opacity)
+        self._appearance(annot, vrect, draw, inner=inner)
+
+    def _free_text(self, obj: DiagramObject, box: fitz.Rect):
+        """A FreeText markup for a text box or callout with its keys set, and
+        a function drawing its box and text on an appearance canvas."""
+        exp = self.exp
+        border = self._color(obj)
+        w = self._width(obj) if obj.border else 0.0
         text_color = obj.font_color or exp.style.text_color
         size_pt = obj.font_size if obj.font_size and obj.font_size > 0 else 12
         size_px = size_pt / self.k
         family = obj.font_family or exp.style.label_family
         align = {"left": 0, "center": 1, "right": 2}.get(obj.h_align, 0)
-        dash = _DASHES.get(obj.line_style)
+        dash = _DASHES.get(obj.line_style) if w else None
 
         annot = self.page.add_freetext_annot(
             self.unrot_rect(box), obj.text or " ",
@@ -658,20 +966,27 @@ class _PageWriter:
             richtext=True,
             style=self._ds(family, size_pt, text_color, obj),
         )
-        self._common(annot, obj, obj.name or _SUBJECTS["textbox"], obj.text, self._private(obj))
-        # After the contents: setting /Contents drops /RC. And no callout -
-        # PyMuPDF writes a default /CL that editors would draw.
+        self._common(annot, obj, self._subject(obj), obj.text, self._private(obj))
+        # After the contents: setting /Contents drops /RC.
         self.doc.xref_set_key(annot.xref, "RC", fitz.get_pdf_str(self._rc(obj, family, size_pt, text_color)))
-        self.doc.xref_set_key(annot.xref, "CL", "null")
-        self.doc.xref_set_key(annot.xref, "IT", "/FreeText")
+        # Bluebeam Revu takes a free text's border colour from the colour in
+        # /DA and its text colour from /DS and /RC, as its own files show.
+        # TODO: verify Acrobat and PDF-XChange read the border colour the same way.
+        r, g, b = _rgb(border)
+        self.doc.xref_set_key(annot.xref, "DA", fitz.get_pdf_str(
+            f"{_pdf_num(r)} {_pdf_num(g)} {_pdf_num(b)} rg /Helv {_pdf_num(size_pt)} Tf"))
+        if obj.fill_color and obj.fill_opacity < 1.0:
+            self.doc.xref_set_key(annot.xref, "FillOpacity", _pdf_num(obj.fill_opacity))
         self._dash_style(annot, obj)
-        vrect = box + (-w / 2, -w / 2, w / 2, w / 2)
         html, css, archive = self._html(obj, family, size_px, text_color)
         pad_x, pad_y = _TEXT_PAD
         text_rect = box + (pad_x, pad_y, -pad_x, -pad_y)
 
         def draw(c: _Canvas):
-            c.rect(box, border, w, obj.line_style, fill=obj.fill_color or None)
+            if w or obj.fill_color:
+                c.rect(box, border if w else None, w, obj.line_style,
+                       fill=obj.fill_color or None, fill_opacity=obj.fill_opacity,
+                       opacity=obj.opacity)
             if not obj.text:
                 return
             local = fitz.Rect(c._p(text_rect.x0, text_rect.y0), c._p(text_rect.x1, text_rect.y1))
@@ -685,7 +1000,7 @@ class _PageWriter:
             # appearance's bounding box, as the viewer clips it.
             local.y1 = max(local.y1, local.y0 + used + 1)
             c.page.insert_htmlbox(local, html, css=css, archive=archive, scale_low=1)
-        self._appearance(annot, vrect, draw, inner=vrect)
+        return annot, draw
 
     def _font_face_css(self, family: str, bold: bool, italic: bool
                        ) -> Tuple[str, Optional[fitz.Archive]]:
@@ -731,8 +1046,10 @@ class _PageWriter:
                 f"text-decoration:{'underline' if obj.underline else 'none'}")
 
     def _ds(self, family, size_pt, color, obj) -> str:
+        # text-valign is Bluebeam's own property; other readers ignore it.
         return (self._span_style(obj, family, size_pt, color)
-                + f";text-align:{obj.h_align or 'left'}")
+                + f";text-align:{obj.h_align or 'left'}"
+                + f";text-valign:{obj.v_align or 'top'}")
 
     def _rc(self, obj, family, size_pt, color) -> str:
         span = self._span_style(obj, family, size_pt, color)
@@ -748,37 +1065,44 @@ class _PageWriter:
 
     # -- derived markups --------------------------------------------------------
 
-    def write_contours(self):
-        """One Ink markup per merged contour level: every ring of that level's
-        union as a stroke of a single editable markup."""
-        objs = [o for o in self.m.objects if o.is_contour]
-        if not objs:
+    def contour_groups(self) -> list:
+        """The merged contour levels, as contours.build_contour_groups gives
+        them but with "top" the index in the page's objects. Hidden contours
+        take no part, as on the canvas."""
+        idx = [i for i, o in enumerate(self.m.objects) if o.is_contour and not o.hidden]
+        if not idx:
             return []
         groups = contours.build_contour_groups(
-            objs, self.m.scale.scale_factor, default_color=self.exp.style.contour_color)
+            [self.m.objects[i] for i in idx], self.m.scale.scale_factor,
+            default_color=self.exp.style.contour_color)
         for g in groups:
-            rings = []
-            for exterior, interiors in g["polygons"]:
-                rings.append(exterior)
-                rings.extend(interiors)
-            rings = [r for r in rings if len(r) >= 2]
-            if not rings:
-                continue
-            color, w = g["color"], float(g.get("width", 2) or 2)
-            annot = self.page.add_ink_annot([[tuple(self.unrot(x, y)) for x, y in r] for r in rings])
-            annot.set_colors(stroke=_rgb(color))
-            annot.set_border(width=w * self.k)
-            annot.update()
-            self._common(annot, None, "Contour", g["reference"],
-                         {"version": FORMAT_VERSION, "derived": "contour",
-                          "reference": g["reference"]})
-            vrect = self._bounds([p for r in rings for p in r]) + (-w, -w, w, w)
-
-            def draw(c: _Canvas, rings=rings, color=color, w=w):
-                for r in rings:
-                    c.polyline(r, color, w)
-            self._appearance(annot, vrect, draw)
+            g["top"] = idx[g["top"]]
         return groups
+
+    def write_contour(self, g: dict):
+        """One Ink markup for a merged contour level: every ring of its union
+        as a stroke of a single editable markup."""
+        rings = []
+        for exterior, interiors in g["polygons"]:
+            rings.append(exterior)
+            rings.extend(interiors)
+        rings = [r for r in rings if len(r) >= 2]
+        if not rings:
+            return
+        color, w = g["color"], float(g.get("width", 2) or 2)
+        annot = self.page.add_ink_annot([[tuple(self.unrot(x, y)) for x, y in r] for r in rings])
+        annot.set_colors(stroke=_rgb(color))
+        annot.set_border(width=w * self.k)
+        annot.update()
+        self._common(annot, None, "Contour", g["reference"],
+                     {"version": FORMAT_VERSION, "derived": "contour",
+                      "reference": g["reference"]})
+        vrect = self._bounds([p for r in rings for p in r]) + (-w, -w, w, w)
+
+        def draw(c: _Canvas):
+            for r in rings:
+                c.polyline(r, color, w)
+        self._appearance(annot, vrect, draw)
 
     def write_legend(self, groups):
         if not groups or not self.m.legend_visible:
@@ -828,25 +1152,44 @@ class _Exporter:
         self.fonts = _Fonts(resolver, self.report)
         self.scratch = fitz.open()
         # (annotation xref, scratch page number, unrotated rect, rotation,
-        #  /Rect, /RD or None)
+        #  /Rect, /RD or None, post-build callback or None)
         self.jobs: List[tuple] = []
+        # (annotation xref, private data) for every markup written
+        self.private: List[Tuple[int, dict]] = []
         try:
             self.author = getpass.getuser()
         except Exception:
             self.author = "Vellum"
 
     def write(self, pages: List[PageMarkup]):
+        given = {m.index for m in pages}
+        for page in self.doc:
+            if page.number not in given:
+                _clear_page_data(self.doc, page)
         for m in pages:
             if not 0 <= m.index < len(self.doc):
                 continue
             w = _PageWriter(self, self.doc[m.index], m)
             w.write_page_data()
-            groups = w.write_contours()
+            # Annotations stack in the order written, so each merged contour
+            # goes in just before its topmost contour, as on the canvas.
+            groups = w.contour_groups()
             for i, obj in enumerate(m.objects):
+                for g in groups:
+                    if g["top"] == i:
+                        w.write_contour(g)
                 w.write_object(i, obj)
             w.write_legend(groups)
             self.report.pages += 1
         self._build_appearances()
+        self._seal()
+
+    def _seal(self):
+        """Record each markup's signature in its private data, now that its
+        keys are final, so an import can tell if it was edited elsewhere."""
+        for xref, private in self.private:
+            private["sig"] = signature(self.doc, xref)
+            self.doc.xref_set_key(xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(private)))
 
     def _build_appearances(self):
         """Turn each scratch drawing into its annotation's appearance stream.
@@ -862,7 +1205,7 @@ class _Exporter:
         if self.jobs:
             self.scratch.subset_fonts()
         first = len(doc)
-        for xref, scratch_no, urect, rot, outer, rd in self.jobs:
+        for xref, scratch_no, urect, rot, outer, rd, post in self.jobs:
             holder = doc.new_page(width=urect.width, height=urect.height)
             holder.show_pdf_page(holder.rect, self.scratch, scratch_no, rotate=rot)
             contents = holder.read_contents()
@@ -876,37 +1219,79 @@ class _Exporter:
             doc.xref_set_key(xref, "Rect", _pdf_array(outer))
             if rd is not None:
                 doc.xref_set_key(xref, "RD", _pdf_array(rd))
+            if post is not None:
+                post(ap)
         if len(doc) > first:
             doc.delete_pages(first, len(doc) - 1)
 
 
-def _open_source(source_path: str | bytes, dpi: float) -> fitz.Document:
-    """The source as a PDF: PDF bytes (a blank page never saved to disk) or a
-    PDF file open as-is; an image becomes a one-page PDF whose page is the
-    image at `dpi`."""
-    if isinstance(source_path, bytes):
-        return fitz.open("pdf", source_path)
-    if source_path.lower().endswith(".pdf"):
-        return fitz.open(source_path)
-    pix = fitz.Pixmap(source_path)
-    k = 72.0 / dpi
-    doc = fitz.open()
-    page = doc.new_page(width=pix.width * k, height=pix.height * k)
-    page.insert_image(page.rect, filename=source_path)
-    return doc
+def _find_image(doc: fitz.Document, xref: int, depth: int = 0) -> Optional[int]:
+    """The first image XObject reachable from form `xref`'s resources."""
+    if depth > 4:
+        return None
+    kind, val = doc.xref_get_key(xref, "Resources/XObject")
+    if kind != "dict":
+        return None
+    for ref in [int(t) for t in re.findall(r"(\d+)\s+0\s+R", val)]:
+        if doc.xref_get_key(ref, "Subtype")[1] == "/Image":
+            return ref
+        found = _find_image(doc, ref, depth + 1)
+        if found:
+            return found
+    return None
 
 
-def export_pdf(source_path: str | bytes, out_path: str, pages: List[PageMarkup], dpi: float,
+def export_pdf(source: bytes, out_path: str, pages: List[PageMarkup], dpi: float,
                style: ExportStyle, resolver: FontResolver) -> ExportReport:
-    """Write `source_path` with `pages`' objects as native annotations to
-    `out_path` (which must differ from `source_path`)."""
-    doc = _open_source(source_path, dpi)
+    """Write the PDF `source` with `pages`' objects as native annotations to
+    `out_path`, which may be the file `source` was read from.
+
+    The file is written beside `out_path` under a temporary name and moved
+    into place only once complete, so a save that fails part-way leaves the
+    previous file as it was.
+    """
+    doc, report = _annotated(source, pages, dpi, style, resolver)
     try:
-        exp = _Exporter(doc, dpi, style, resolver)
-        exp.write(pages)
-        # garbage=4 merges the identical font programs that every appearance
-        # brings with it, so each font is stored once.
-        doc.save(out_path, garbage=4, deflate=True)
-        return exp.report
+        fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix=".vellum-",
+                                   dir=os.path.dirname(os.path.abspath(out_path)))
+        os.close(fd)
+        try:
+            # garbage=4 merges the identical font programs that every
+            # appearance brings with it, so each font is stored once.
+            doc.save(tmp, garbage=4, deflate=True)
+            os.replace(tmp, out_path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        return report
     finally:
         doc.close()
+
+
+def export_pdf_bytes(source: bytes, pages: List[PageMarkup], dpi: float,
+                     style: ExportStyle, resolver: FontResolver
+                     ) -> Tuple[bytes, ExportReport]:
+    """As `export_pdf`, but return the PDF instead of writing a file."""
+    doc, report = _annotated(source, pages, dpi, style, resolver)
+    try:
+        return doc.tobytes(garbage=4, deflate=True), report
+    finally:
+        doc.close()
+
+
+def _annotated(source: bytes, pages: List[PageMarkup], dpi: float,
+               style: ExportStyle, resolver: FontResolver
+               ) -> Tuple[fitz.Document, ExportReport]:
+    """The PDF `source` with `pages`' objects written in as annotations.
+    The caller closes the document."""
+    doc = fitz.open("pdf", source)
+    try:
+        # The markups Vellum imported on opening are written again below
+        # from the objects (moved, edited or deleted as they now are).
+        strip_markups(doc)
+        exp = _Exporter(doc, dpi, style, resolver)
+        exp.write(pages)
+    except Exception:
+        doc.close()
+        raise
+    return doc, exp.report

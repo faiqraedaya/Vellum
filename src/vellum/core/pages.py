@@ -98,6 +98,57 @@ def blank_pdf(width_px: int, height_px: int, dpi: float) -> fitz.Document:
     return doc
 
 
+def image_pdf(path: str, dpi: float) -> fitz.Document:
+    """A one-page PDF holding the image at `path`, sized so it renders at
+    `dpi` to exactly the image's own pixels: a markup placed on it lands on
+    the same pixel it would on the image.
+
+    Raises ValueError if the image is too large for the canvas. MuPDF raises
+    its own errors for a file it cannot read as an image.
+    """
+    pix = fitz.Pixmap(path)
+    problem = size_problem(pix.width, pix.height)
+    if problem:
+        raise ValueError(problem)
+    k = PT_PER_INCH / dpi
+    doc = fitz.open()
+    page = doc.new_page(width=pix.width * k, height=pix.height * k)
+    page.insert_image(page.rect, filename=path)
+    return doc
+
+
+def paper_name(width_pt: float, height_pt: float, tolerance_mm: float = 1.0) -> str | None:
+    """The paper preset a page of this size matches, with its orientation
+    ("A4 portrait"), or None. `tolerance_mm` absorbs the rounding of sizes
+    stored in whole points."""
+    w_mm = width_pt / PT_PER_INCH * MM_PER_INCH
+    h_mm = height_pt / PT_PER_INCH * MM_PER_INCH
+    short, long_ = sorted((w_mm, h_mm))
+    for preset in PRESETS:
+        if preset.group != "Paper":
+            continue
+        p_short = to_inches(preset.width, preset.unit, DEFAULT_DPI) * MM_PER_INCH
+        p_long = to_inches(preset.height, preset.unit, DEFAULT_DPI) * MM_PER_INCH
+        if abs(short - p_short) <= tolerance_mm and abs(long_ - p_long) <= tolerance_mm:
+            if abs(w_mm - h_mm) <= tolerance_mm:
+                return preset.name
+            return f"{preset.name} {'portrait' if h_mm > w_mm else 'landscape'}"
+    return None
+
+
+def moved_order(count: int, rows: list[int], gap: int) -> list[int]:
+    """The page order after moving pages `rows` of `count`, kept in their
+    order, into `gap` (0 = before the first page, `count` = after the last),
+    counted before the move."""
+    moving = sorted(set(rows))
+    if any(not 0 <= r < count for r in moving) or not 0 <= gap <= count:
+        raise ValueError(f"Cannot move pages {rows} to gap {gap} of {count} pages")
+    taken = set(moving)
+    rest = [i for i in range(count) if i not in taken]
+    at = gap - sum(1 for r in moving if r < gap)
+    return rest[:at] + moving + rest[at:]
+
+
 def ratio_text(width: float, height: float) -> str:
     """A page's aspect ratio in the form people say it: 16 : 9, 1 : 1.414."""
     from math import gcd

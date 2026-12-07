@@ -15,6 +15,11 @@ class Tool(Enum):
     ADD_POLYLINE         = "add_polyline"
     ADD_ELLIPSE          = "add_ellipse"
     ADD_TEXTBOX          = "add_textbox"
+    ADD_CALLOUT          = "add_callout"
+    ADD_ARROW            = "add_arrow"
+    ADD_RECTANGLE        = "add_rectangle"
+    ADD_ARC              = "add_arc"
+    ADD_IMAGE            = "add_image"
     ADD_POLYLINE_CONTOUR = "add_polyline_contour"
     ADD_POINT_CONTOUR    = "add_point_contour"
 
@@ -33,6 +38,11 @@ TOOL_LABELS = {
     Tool.ADD_POLYLINE:       "Add polyline",
     Tool.ADD_ELLIPSE:        "Add ellipse",
     Tool.ADD_TEXTBOX:        "Add text box",
+    Tool.ADD_CALLOUT:        "Add callout",
+    Tool.ADD_ARROW:          "Add arrow",
+    Tool.ADD_RECTANGLE:      "Add rectangle",
+    Tool.ADD_ARC:            "Add arc",
+    Tool.ADD_IMAGE:          "Add image",
     Tool.ADD_POLYLINE_CONTOUR: "Add polyline contour",
     Tool.ADD_POINT_CONTOUR:    "Add point contour",
 }
@@ -51,9 +61,26 @@ TOOL_SHORTCUTS = {
     Tool.ADD_POLYLINE:       "N",
     Tool.ADD_ELLIPSE:        "E",
     Tool.ADD_TEXTBOX:        "B",
+    Tool.ADD_CALLOUT:        "Q",
+    Tool.ADD_ARROW:          "W",
+    Tool.ADD_RECTANGLE:      "R",
+    Tool.ADD_ARC:            "U",
+    Tool.ADD_IMAGE:          "I",
     Tool.ADD_POLYLINE_CONTOUR: "K",
     Tool.ADD_POINT_CONTOUR:    "P",
 }
+
+# The tools by purpose: the Tools menu's submenus, and the toolbar's
+# separated groups, in this order.
+TOOL_GROUPS = (
+    ("Navigate", (Tool.PAN, Tool.SELECT, Tool.ZOOM_RECT)),
+    ("Calibrate", (Tool.SET_ORIGIN, Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS)),
+    ("Measure", (Tool.ADD_POINT, Tool.ADD_LINE, Tool.ADD_ANGLE, Tool.ADD_POLYGON,
+                 Tool.ADD_POLYLINE, Tool.ADD_ELLIPSE)),
+    ("Markup", (Tool.ADD_TEXTBOX, Tool.ADD_CALLOUT, Tool.ADD_ARROW, Tool.ADD_RECTANGLE,
+                Tool.ADD_ARC, Tool.ADD_IMAGE)),
+    ("Contour", (Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR)),
+)
 
 TOOL_HELP = {
     Tool.PAN:                "Pan / zoom — drag to pan · scroll to zoom · Ctrl+0 to fit",
@@ -69,6 +96,11 @@ TOOL_HELP = {
     Tool.ADD_POLYLINE:       "Add polyline — click vertices · double-click or right-click to finish",
     Tool.ADD_ELLIPSE:        "Add ellipse — click 2 corners of the bounding box · hold Shift for a circle",
     Tool.ADD_TEXTBOX:        "Add text box — click 2 corners of the box · then enter text and style",
+    Tool.ADD_CALLOUT:        "Add callout — click the arrow tip · then 2 corners of the text box",
+    Tool.ADD_ARROW:          "Add arrow — click the tail · then the tip",
+    Tool.ADD_RECTANGLE:      "Add rectangle — click 2 corners · hold Shift for a square",
+    Tool.ADD_ARC:            "Add arc — click the start · a point on the arc · then the end",
+    Tool.ADD_IMAGE:          "Add image — click 2 corners of the box · then choose the image",
     Tool.ADD_POLYLINE_CONTOUR: "Add polyline contour — click vertices · double-click to finish · then define contour levels",
     Tool.ADD_POINT_CONTOUR:    "Add point contour — click a point · then define contour levels",
 }
@@ -80,11 +112,11 @@ CANVAS_GESTURES = (
     ("Zoom in or out", "Scroll wheel"),
     ("Finish a polygon or polyline", "Double-click or right-click"),
     ("Lock to horizontal or vertical", "Hold Shift while placing"),
-    ("Draw a circle", "Hold Shift with Add ellipse"),
+    ("Draw a circle or square", "Hold Shift with Add ellipse or Add rectangle"),
     ("Add to the selection", "Ctrl+click or Ctrl+drag"),
     ("Move a vertex", "Drag its handle on a selected object"),
     ("Delete a vertex", "Right-click the vertex"),
     ("Insert a vertex", "Right-click an edge"),
-    ("Edit an object", "Double-click it in the objects list"),
+    ("Show an object's properties", "Double-click it, or its row in the objects table"),
     ("Nudge the selection", "Arrow keys · Shift+arrow for 10 px"),
 )

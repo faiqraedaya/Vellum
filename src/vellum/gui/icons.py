@@ -89,12 +89,43 @@ _GLYPHS = {
     "type": (
         '<path d="M12 4v16"/><path d="M4 7V5h16v2"/><path d="M9 20h6"/>'
     ),
+    "message-square": (
+        '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'
+    ),
+    "arrow-up-right": '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
+    "square": '<rect x="3" y="5" width="18" height="14"/>',
+    "arc": '<path d="M4 20A16 16 0 0 1 20 4"/>',
+    "image": (
+        '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/>'
+        '<circle cx="9" cy="9" r="2"/>'
+        '<path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>'
+    ),
     "target": (
         '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/>'
         '<circle cx="12" cy="12" r="1.5"/>'
     ),
     "path-offset": (
         '<path d="m3 12 5-6 4 4 6.5-7"/><path d="m3 20 5-6 4 4 6.5-7"/>'
+    ),
+
+    # -- Grid and snapping ---------------------------------------------------
+    # The snap glyphs share one motif: the square marker the canvas draws on
+    # a snap target, sitting on what it snaps to.
+    "grid": (
+        '<rect width="18" height="18" x="3" y="3" rx="2"/>'
+        '<path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/><path d="M15 3v18"/>'
+    ),
+    "snap-grid": (
+        '<path d="M3 9h18"/><path d="M9 3v18"/><path d="M3 15h9"/><path d="M15 3v9"/>'
+        '<rect x="12" y="12" width="6" height="6"/>'
+    ),
+    "snap-content": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<path d="M8 17h3.5"/><rect x="11.5" y="14.5" width="5" height="5"/>'
+    ),
+    "snap-markup": (
+        '<path d="M4 20 13 11"/><rect x="13" y="5" width="6" height="6"/>'
     ),
 
     # -- File / document ----------------------------------------------------
@@ -123,6 +154,34 @@ _GLYPHS = {
         '<path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>'
     ),
     "close": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+
+    # -- Side panels ---------------------------------------------------------
+    "list": (
+        '<path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/>'
+        '<path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/>'
+    ),
+    "settings-2": (
+        '<path d="M20 7h-9"/><path d="M14 17H5"/>'
+        '<circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>'
+    ),
+    "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+    "files": (
+        '<path d="M20 7h-3a2 2 0 0 1-2-2V2"/>'
+        '<path d="M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z"/>'
+        '<path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8"/>'
+    ),
+    "filter": '<path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"/>',
+    "eye-off": (
+        '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/>'
+        '<path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/>'
+        '<path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/>'
+        '<path d="m2 2 20 20"/>'
+    ),
+    "lock": (
+        '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/>'
+        '<path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
+    ),
     "chevron-down": '<path d="m6 9 6 6 6-6"/>',
     "chevron-up": '<path d="m18 15-6-6-6 6"/>',
     "chevron-left": '<path d="m15 18-6-6 6-6"/>',
@@ -151,6 +210,11 @@ _TOOL_GLYPH = {
     Tool.ADD_POLYLINE: "waypoints",
     Tool.ADD_ELLIPSE: "ellipse",
     Tool.ADD_TEXTBOX: "type",
+    Tool.ADD_CALLOUT: "message-square",
+    Tool.ADD_ARROW: "arrow-up-right",
+    Tool.ADD_RECTANGLE: "square",
+    Tool.ADD_ARC: "arc",
+    Tool.ADD_IMAGE: "image",
     Tool.ADD_POINT_CONTOUR: "target",
     Tool.ADD_POLYLINE_CONTOUR: "path-offset",
 }
@@ -162,6 +226,18 @@ _ACTION_GLYPH = {
     "export": "download",
     "prev": "chevron-left",
     "next": "chevron-right",
+    "grid": "grid",
+    "snap-grid": "snap-grid",
+    "snap-content": "snap-content",
+    "snap-markup": "snap-markup",
+    "objects": "list",
+    "document": "info",
+    "pages": "files",
+    "properties": "settings-2",
+    "search": "search",
+    "filter": "filter",
+    "hidden": "eye-off",
+    "locked": "lock",
 }
 
 
@@ -238,6 +314,11 @@ _KIND_GLYPH = {
     "polyline": "waypoints",
     "ellipse": "ellipse",
     "textbox": "type",
+    "callout": "message-square",
+    "arrow": "arrow-up-right",
+    "rectangle": "square",
+    "arc": "arc",
+    "image": "image",
     "polyline_contour": "path-offset",
     "point_contour": "target",
 }
@@ -259,17 +340,23 @@ def app_icon() -> QIcon:
     Rendered to a pixmap per size rather than handed to QIcon as a file, so
     it does not depend on Qt's SVG icon-engine plugin being in the bundle.
     """
-    renderer = QSvgRenderer(str(_app_icon_path()))
     result = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
-        renderer.render(painter, QRectF(0, 0, size, size))
-        painter.end()
-        result.addPixmap(pixmap)
+        result.addPixmap(app_pixmap(size, ratio=1.0))
     return result
+
+
+def app_pixmap(size: int, ratio: float = 2.0) -> QPixmap:
+    """The application icon drawn from its vector at exactly `size`."""
+    renderer = QSvgRenderer(str(_app_icon_path()))
+    pixmap = QPixmap(int(size * ratio), int(size * ratio))
+    pixmap.setDevicePixelRatio(ratio)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    renderer.render(painter, QRectF(0, 0, size, size))
+    painter.end()
+    return pixmap
 
 
 def kind_icon(kind: str) -> QIcon:

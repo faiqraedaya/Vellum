@@ -8,8 +8,9 @@ unary_union = merge overlapping shapes into one outer boundary).
 """
 from typing import List, Tuple
 
-from shapely.geometry import LineString, Point as SPoint
-from shapely.ops import unary_union
+# shapely is imported inside the functions that use it: it pulls in NumPy,
+# which costs up to a second at startup and is only needed once a contour
+# is drawn.
 
 # Number of segments per quarter circle when buffering (smoothness of arcs).
 _QUAD_SEGS = 16
@@ -25,6 +26,8 @@ Polygon = Tuple[List[Tuple[float, float]], List[List[Tuple[float, float]]]]
 def level_geometry(kind: str, points_img: list, dist_px: float):
     """Return a shapely geometry for one contour level, or None if it can't be
     built (too few points, non-positive distance)."""
+    from shapely.geometry import LineString, Point as SPoint
+
     if dist_px <= 0:
         return None
     try:
@@ -74,7 +77,11 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
     """Group contour levels across all contour objects by reference label,
     union each group, and return an ordered list of:
 
-        {"reference": str, "color": "#rrggbb", "polygons": [Polygon, ...]}
+        {"reference": str, "color": "#rrggbb", "width": float,
+         "polygons": [Polygon, ...], "top": int}
+
+    "top" is the position in `contour_objs` of the last object that adds to
+    the group: the merged boundary is drawn at that object's layer.
 
     Matching is case-insensitive and whitespace-normalized (see `_ref_key`), so
     contours sharing the same label merge into one outer boundary even if typed
@@ -83,6 +90,8 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
     and stroke width for a group come from the first level that defines it
     (insertion order), so the legend maps reference -> one color/width.
     """
+    from shapely.ops import unary_union
+
     sf = scale_factor if scale_factor and scale_factor > 0 else 1.0
 
     order: List[str] = []   # group keys, in first-seen order
@@ -90,8 +99,9 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
     display: dict = {}      # key -> first-seen reference label (for the legend)
     colors: dict = {}       # key -> color of first level seen
     widths: dict = {}       # key -> stroke width of first level seen
+    tops: dict = {}         # key -> position of the last object adding to it
 
-    for obj in contour_objs:
+    for n, obj in enumerate(contour_objs):
         for level in obj.levels:
             ref = str(level.get("reference", "")).strip()
             key = _ref_key(ref)
@@ -111,6 +121,7 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
                 widths[key] = w if w > 0 else DEFAULT_CONTOUR_WIDTH
                 order.append(key)
             geoms[key].append(geom)
+            tops[key] = n
 
     groups = []
     for key in order:
@@ -123,5 +134,6 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
             "color": colors[key],
             "width": widths[key],
             "polygons": polygons,
+            "top": tops[key],
         })
     return groups

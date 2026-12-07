@@ -94,7 +94,6 @@ class _Tokens:
 
     # -- Typography ---------------------------------------------------------
     FONT_FAMILY: str = "Inter"
-    FONT_FALLBACK: str = ""       # resolved at apply_theme time
 
     # Sizes in px - Qt scales with DPI
     FONT_TITLE: int = 22
@@ -168,6 +167,10 @@ class _Tokens:
     # A filled note on a drawing: pale enough that dark type still reads on it.
     MARK_TEXTBOX_FILL: str = "#FFFBEB"
     MARK_CONTOUR: str = "#57534E"      # neutral: levels carry their own colour
+    # Plain markups (arrows, rectangles, arcs, callouts, images): red, the
+    # colour PDF markup editors such as Bluebeam Revu default to, so a
+    # markup made here looks like one made there.
+    MARK_MARKUP: str = "#DC2626"
 
     # The origin fiducial. Red by convention on a measurement canvas, and
     # deliberately not ERROR: nothing has gone wrong, it marks the datum.
@@ -261,11 +264,14 @@ class _Tokens:
         return px * 72.0 / dpi
 
     def font_css(self) -> str:
-        parts = [f'"{self.FONT_FAMILY}"']
-        if self.FONT_FALLBACK and self.FONT_FALLBACK != self.FONT_FAMILY:
-            parts.append(f'"{self.FONT_FALLBACK}"')
-        parts.append("sans-serif")
-        return ", ".join(parts)
+        # One family only. Every extra family in a QSS stack makes Qt scan the
+        # whole system font database on the first text layout, which cost 1-2 s
+        # of startup on Windows. Nothing is lost: apply_theme already swaps in
+        # the platform family when Inter is unavailable, and Qt falls back per
+        # glyph on its own for characters Inter lacks. A sub-control rule
+        # (::tab, ::section) that sets a font size must restate this family:
+        # it does not inherit it, and the empty family costs the same scan.
+        return f'"{self.FONT_FAMILY}"'
 
 
 Tokens = _Tokens()
@@ -696,6 +702,7 @@ QTabBar::tab {{
     border: none;
     border-bottom: 2px solid transparent;
     padding: 8px 16px;
+    font-family: {f};
     font-size: {T.FONT_LABEL}px;
     font-weight: {T.WEIGHT_MEDIUM};
     color: {T.ink(T.INK_SECONDARY)};
@@ -745,6 +752,7 @@ QHeaderView::section {{
     border: none;
     border-bottom: 1px solid {T.ink(T.SURFACE_BORDER)};
     padding: 6px 10px;
+    font-family: {f};
     font-size: {T.FONT_CAPTION}px;
     font-weight: {T.WEIGHT_SEMIBOLD};
     color: {T.ink(T.INK_SECONDARY)};
@@ -1047,6 +1055,17 @@ QPushButton[variant="nav"]:focus {{
     padding: 4px 8px;
 }}
 
+/* -- Panel rail -------------------------------------------- */
+/* The buttons that pick a sidebar's panel, on the window's edge. */
+QWidget#panelRail {{
+    background: {T.ink(T.SURFACE_WASH)};
+    border-left: 1px solid {T.ink(T.SURFACE_BORDER)};
+}}
+QWidget#panelRail[side="left"] {{
+    border-left: none;
+    border-right: 1px solid {T.ink(T.SURFACE_BORDER)};
+}}
+
 /* -- ScrollArea -------------------------------------------- */
 QScrollArea {{
     background: {T.CANVAS};
@@ -1082,25 +1101,28 @@ def load_fonts() -> str:
             continue
         registered.extend(QFontDatabase.applicationFontFamilies(font_id))
 
-    if wanted in registered or wanted in QFontDatabase.families():
+    # The registered names are checked before QFontDatabase.families(): listing
+    # the system fonts costs up to a second on Windows and is only needed when
+    # the bundled files did not register.
+    if wanted in registered:
         return wanted
     # "Inter Variable" before "Inter Variable Text SemiBold": the shortest
     # name that still starts with the token is the family, not a weight.
     variants = [name for name in registered if name.startswith(wanted)]
-    return min(variants, key=len) if variants else ""
+    if variants:
+        return min(variants, key=len)
+    return wanted if wanted in QFontDatabase.families() else ""
 
 
 def apply_theme(app: QApplication) -> None:
     """Apply the unified theme to a QApplication. Call once after construction."""
 
     # Resolve font: the bundled Inter first, the platform sans-serif only if
-    # registering it failed. The platform family is kept either way so the QSS
-    # font stack ends somewhere real.
+    # registering it failed.
     platform_family = app.font().family()
     family = load_fonts()
     if family:
         object.__setattr__(Tokens, "FONT_FAMILY", family)
-        object.__setattr__(Tokens, "FONT_FALLBACK", platform_family)
     else:
         family = platform_family
         object.__setattr__(Tokens, "FONT_FAMILY", family)

@@ -1,6 +1,6 @@
 [project]
 name = "Vellum"
-version = "2.0.0"
+version = "2.1.0"
 description = "Mark up images and PDFs with scaled measurements, annotations and contours."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -11,9 +11,13 @@ dependencies = [
     "shapely>=2.0",
 ]
 
+[project.scripts]
+vellum = "vellum.app:main"
+
 [dependency-groups]
 dev = [
     "pyinstaller>=6.20.0",
+    "pytest>=9.2.0",
 ]
 
 [build-system]

@@ -1,35 +1,74 @@
+import base64
 import math
 import os
 from copy import deepcopy
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
-from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QSize, Signal
+from PySide6.QtCore import QEvent, QPoint, Qt, QPointF, QRect, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontInfo, QFontMetrics, QImage, QPainter, QPalette, QPen,
     QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QMenu, QPlainTextEdit, QSizePolicy,
-    QTabBar, QToolButton, QWidget,
+    QApplication, QDialog, QFileDialog, QMenu, QMessageBox, QPlainTextEdit,
+    QSizePolicy, QTabBar, QToolButton, QWidget,
 )
 
 from ..core.constants import Tool
-from ..core import contours
+from ..core import contours, page_labels, pages, snap
 from .dialogs import (
-    ContourLevelsDialog, EditObjectDialog, LegendTitleDialog, NameDialog,
+    ContourLevelsDialog, LegendTitleDialog, NameDialog,
     ScaleCoordsDialog, ScaleDistanceDialog, SetOriginDialog, TextBoxDialog,
+    textbox_fields,
 )
-from ..core.models import DiagramObject, Point, ScaleInfo
-from ..core.pdf_export import ExportStyle, PageMarkup
+from ..core.models import DiagramObject, Point, ScaleInfo, callout_leader
+from ..core.pdf_export import ExportStyle, PageMarkup, arc_points, arrowhead
+from ..core.pdf_import import PageImport, import_markups
 from . import icons
 from .theme import Tokens as T
 
 _HIT_R      = 8   # hit-test radius in screen pixels
 _DRAG_THRESH = 4  # pixels before a press becomes a drag
 _MAX_UNDO   = 100 # maximum retained undo steps (per page)
+# Wait this long after the view stops changing before redrawing the PDF page
+# sharp: long enough to skip every frame of a pan or zoom, short enough to
+# feel immediate.
+_SHARP_DELAY_MS = 120
+# Qt measures a mitre from the join point in pen widths; the PDF default
+# limit of 10 (ISO 32000-1, 8.4.3.5) is the full mitre length, twice that.
+_MITER_LIMIT = 5.0
+# A new callout's leader leaves its box straight for this many points before
+# turning to the tip; Bluebeam Revu's callouts in the reference file have a
+# 19.8 pt landing.
+_CALLOUT_LANDING_PT = 20.0
+# Snapping. The radius is how near the cursor must come to a corner, line or
+# markup to snap to it; a little wider than the hit radius, since a snap
+# target cannot be clicked twice to correct a miss.
+_SNAP_R = 10          # screen pixels
+_SNAP_MARK_R = 5.0    # half-size of the snap marker, screen pixels
+# Grid lines closer than this on screen are thinned for drawing (every 2nd,
+# 3rd... line); snapping still uses every intersection.
+_GRID_MIN_GAP = 8     # screen pixels
+_GRID_ALPHA = 0.3     # faint, so the grid never competes with the drawing
+
+# Text search highlight: a wash light enough that the text under it still
+# reads, and a margin so the outline clears the glyphs.
+_SEARCH_FILL_ALPHA = 0.2
+_SEARCH_PAD_PX = 3    # screen pixels
+
+# Tools where Shift locks the next point to horizontal or vertical (or, for
+# an ellipse or rectangle, to a square box). Shift overrides snapping.
+_LOCKABLE_TOOLS = {
+    Tool.ADD_LINE, Tool.ADD_ANGLE, Tool.ADD_POLYGON, Tool.ADD_POLYLINE,
+    Tool.ADD_POLYLINE_CONTOUR, Tool.ADD_ELLIPSE, Tool.ADD_ARROW, Tool.ADD_RECTANGLE,
+    Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS,
+}
+# Tools that do not place points, so never snap.
+_NON_PLACING_TOOLS = {Tool.PAN, Tool.SELECT, Tool.ZOOM_RECT}
 
 # Every colour here comes from theme.py. A mark is an encoded value drawn on
 # top of the user's document, so it keeps its colour - and every mark carries
@@ -44,6 +83,11 @@ _KIND_COLOR = {
     "textbox":  QColor(T.MARK_TEXTBOX),
     "polyline_contour": QColor(T.MARK_CONTOUR),
     "point_contour":    QColor(T.MARK_CONTOUR),
+    "arrow":     QColor(T.MARK_MARKUP),
+    "rectangle": QColor(T.MARK_MARKUP),
+    "arc":       QColor(T.MARK_MARKUP),
+    "callout":   QColor(T.MARK_MARKUP),
+    "image":     QColor(T.MARK_MARKUP),
 }
 
 _SEL_COLOR      = QColor(T.MARK_SELECTED)   # the current selection
@@ -126,6 +170,37 @@ def _ellipse_circumference(a: float, b: float) -> float:
     return math.pi * (a + b) * (1 + (3 * h) / (10 + math.sqrt(4 - 3 * h)))
 
 
+def _circle_through(a, b, c) -> Optional[Tuple[float, float, float]]:
+    """(cx, cy, r) of the circle through three points, or None if they are
+    in a line."""
+    (ax, ay), (bx, by), (cx, cy) = a, b, c
+    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(d) < 1e-9:
+        return None
+    a2, b2, c2 = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
+    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    return ux, uy, math.hypot(ax - ux, ay - uy)
+
+
+def _arc_through(a, b, c):
+    """The arc from `a` through `b` to `c` as (box, start_deg, end_deg) in the
+    DiagramObject arc convention, or None if the points are in a line."""
+    circle = _circle_through(a, b, c)
+    if circle is None:
+        return None
+    ux, uy, r = circle
+
+    def angle(p):
+        return math.degrees(math.atan2(-(p[1] - uy), p[0] - ux)) % 360.0
+    a1, a2, a3 = angle(a), angle(b), angle(c)
+    # Arcs run anticlockwise as seen: if that way round from the first
+    # point misses the middle one, the arc runs from the last point instead.
+    if (a2 - a1) % 360.0 > (a3 - a1) % 360.0:
+        a1, a3 = a3, a1
+    return [[ux - r, uy - r], [ux + r, uy + r]], a1, a3
+
+
 def _seg_insert_point(screen_pos: QPointF, sa: QPointF, sb: QPointF) -> QPointF:
     """Project screen_pos onto segment sa→sb and return the closest screen point."""
     ax, ay = sa.x(), sa.y()
@@ -201,8 +276,9 @@ class DocumentTab:
     """All state that belongs to a single opened document (image or PDF). Page
     annotations live in `pages` (keyed by page index); everything here is shared
     across the document's pages (the open file, current view, PDF handle)."""
-    file_path: str = ""
-    title: str = ""                     # a blank page's name; files use their own
+    file_path: str = ""                 # the PDF it saves to; "" until first saved
+    title: str = ""                     # name of a document not yet saved
+    suggested_path: str = ""            # offered on the first save
     pixmap: Optional[QPixmap] = None
     pdf_doc: object = None              # fitz.Document or None
     pdf_page_index: int = 0
@@ -212,8 +288,18 @@ class DocumentTab:
     pan: QPointF = field(default_factory=QPointF)
 
     pages: Dict[int, PageState] = field(default_factory=dict)
-
-    session_path: Optional[str] = None
+    # The pages as they were when last opened or saved, so a document can
+    # tell whether it holds changes not yet saved into its PDF.
+    baseline: dict = field(default_factory=dict)
+    # The shown PDF page as a MuPDF display list: parsed once, then redrawn
+    # at whatever zoom the view needs (see ImageViewer._render_sharp).
+    display_list: object = None
+    # Snap targets from each page's vector content (core.snap.SnapIndex),
+    # built the first time snapping to content needs them.
+    snap_content: Dict[int, object] = field(default_factory=dict)
+    # Pages moved, inserted, deleted or relabelled since opening or saving:
+    # changes the per-page state comparison against `baseline` cannot see.
+    structure_changed: bool = False
 
     def page(self, index: int) -> PageState:
         """Return the PageState for `index`, creating it on first access."""
@@ -251,10 +337,13 @@ class ImageViewer(QWidget):
     objects_changed       = Signal()
     selection_changed     = Signal(list)
     delete_requested      = Signal()
+    properties_requested  = Signal()      # show the selection's properties
 
     # Tab lifecycle
     tab_changed          = Signal(int)     # active tab index changed (or -1)
     tab_close_requested  = Signal(int)     # user clicked X — MainWindow decides
+    tab_menu_requested   = Signal(int, QPoint)  # tab index, global position
+    pages_changed        = Signal()        # pages moved, added, removed or relabelled
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -262,6 +351,8 @@ class ImageViewer(QWidget):
         # --- Shared (cross-tab) state ---
         self.current_tool  = Tool.PAN
         self._clipboard: List[DiagramObject] = []
+        # The object whose format the format painter applies, or None.
+        self._format_source: Optional[DiagramObject] = None
         self._mouse_img: Optional[QPointF] = None
 
         # Transient interaction state (also cross-tab; cancelled on tab switch)
@@ -310,6 +401,32 @@ class ImageViewer(QWidget):
         # Arrow-key nudge burst tracking
         self._nudge_burst_active = False
 
+        # Grid and snapping (shared by every tab, like the view toggles)
+        self._grid_visible = False
+        self._snap_to_grid = False
+        self._snap_to_content = False
+        self._snap_to_markup = False
+        self._grid_spacing_mm = snap.DEFAULT_GRID_SPACING_MM
+        # Spacing in drawing units at each page's scale, or None for the
+        # spacing on paper above.
+        self._grid_spacing_world: Optional[float] = None
+        self._snap_hit: Optional[tuple] = None   # (x, y, kind) under the cursor
+        self._markup_snap: Optional[tuple] = None  # (signature, SnapIndex)
+
+        # The visible part of the PDF page drawn from its vectors at screen
+        # resolution: (view key, image-px rect it covers, pixmap).
+        self._sharp: Optional[tuple] = None
+        self._sharp_timer = QTimer(self)
+        self._sharp_timer.setSingleShot(True)
+        self._sharp_timer.setInterval(_SHARP_DELAY_MS)
+        self._sharp_timer.timeout.connect(self._render_sharp)
+
+        # Decoded image markups: uid -> (hash of the encoded data, QPixmap).
+        self._image_cache: Dict[str, tuple] = {}
+
+        # The text search result being shown: (tab, page index, image-px rect).
+        self._search_hit: Optional[tuple] = None
+
         # --- Tabs ---
         self._tabs: List[DocumentTab] = []
         self._active_idx: int = -1
@@ -328,6 +445,9 @@ class ImageViewer(QWidget):
         self._tab_bar.currentChanged.connect(self._on_tab_bar_current_changed)
         self._tab_bar.tabCloseRequested.connect(self._on_tab_bar_close_requested)
         self._tab_bar.tabMoved.connect(self._on_tab_bar_moved)
+        # The tab bar ignores right-clicks, which would otherwise fall
+        # through to the canvas and open its menu.
+        self._tab_bar.installEventFilter(self)
         self._tab_bar.hide()
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -506,17 +626,15 @@ class ImageViewer(QWidget):
         return self._active.display_label() if self._active else ""
 
     def current_tab_pdf_bytes(self) -> bytes:
-        """The active document as PDF bytes, for one with no file on disk."""
+        """The active document as PDF bytes, without the markups Vellum took
+        over as objects: what a save writes those objects into."""
         if self._active is None or self._active.pdf_doc is None:
             return b""
         return self._active.pdf_doc.tobytes()
 
-    def current_tab_session_path(self) -> Optional[str]:
-        return self._active.session_path if self._active else None
-
-    def set_current_tab_session_path(self, path: Optional[str]):
-        if self._active is not None:
-            self._active.session_path = path
+    def current_tab_suggested_path(self) -> str:
+        """Where a document not yet saved is offered to be saved first."""
+        return self._active.suggested_path if self._active else ""
 
     def add_tab(self, file_path: str = "", activate: bool = True, title: str = "") -> int:
         """Create a new (empty) tab and optionally make it active."""
@@ -603,6 +721,8 @@ class ImageViewer(QWidget):
         label = tab.display_label()
         if tab.pdf_doc is not None and len(tab.pdf_doc) > 1:
             label = f"{label}  [{tab.pdf_page_index + 1}/{len(tab.pdf_doc)}]"
+        if self._tab_modified(tab):
+            label += " *"
         return label
 
     def _cancel_transient_interactions(self):
@@ -653,6 +773,15 @@ class ImageViewer(QWidget):
     def _on_tab_bar_close_requested(self, idx: int):
         # MainWindow decides whether to close (with confirmation if needed).
         self.tab_close_requested.emit(idx)
+
+    def eventFilter(self, watched, event):
+        if (watched is self._tab_bar and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.RightButton):
+            idx = self._tab_bar.tabAt(event.position().toPoint())
+            if idx >= 0:
+                self.tab_menu_requested.emit(idx, event.globalPosition().toPoint())
+            return True
+        return super().eventFilter(watched, event)
 
     def _on_tab_bar_moved(self, from_idx: int, to_idx: int):
         if from_idx == to_idx:
@@ -725,7 +854,67 @@ class ImageViewer(QWidget):
         if self._page is None or self._page.legend_visible == visible:
             return
         self._page.legend_visible = visible
+        # Saved with the page, so it counts as a change to the document.
+        self.objects_changed.emit()
         self.update()
+
+    def set_grid_visible(self, on: bool):
+        self._grid_visible = on
+        self.update()
+
+    def set_snap_to_grid(self, on: bool):
+        self._snap_to_grid = on
+        self._snap_hit = None
+        self.update()
+
+    def set_snap_to_content(self, on: bool):
+        self._snap_to_content = on
+        self._snap_hit = None
+        self.update()
+
+    def set_snap_to_markup(self, on: bool):
+        self._snap_to_markup = on
+        self._snap_hit = None
+        self.update()
+
+    @property
+    def grid_spacing_mm(self) -> float:
+        return self._grid_spacing_mm
+
+    def set_grid_spacing_mm(self, spacing_mm: float):
+        """Space the grid `spacing_mm` apart on the page as printed."""
+        if spacing_mm <= 0:
+            raise ValueError(f"Grid spacing must be positive, got {spacing_mm} mm")
+        self._grid_spacing_mm = spacing_mm
+        self._grid_spacing_world = None
+        self._snap_hit = None
+        self.update()
+
+    @property
+    def grid_spacing_world(self) -> Optional[float]:
+        """The spacing in drawing units, or None if it is set on paper."""
+        return self._grid_spacing_world
+
+    def set_grid_spacing_world(self, spacing: float):
+        """Space the grid `spacing` drawing units apart at each page's scale,
+        with lines on round world coordinates."""
+        if spacing <= 0:
+            raise ValueError(f"Grid spacing must be positive, got {spacing}")
+        self._grid_spacing_world = spacing
+        self._snap_hit = None
+        self.update()
+
+    def world_per_mm(self) -> float:
+        """Drawing units per millimetre of this page as printed."""
+        return snap.grid_spacing_px(1.0, self._pdf_dpi) * self.scale_info.scale_factor
+
+    def _grid(self) -> Tuple[float, Tuple[float, float]]:
+        """The grid's spacing in image px, and an intersection on it."""
+        sf = self.scale_info.scale_factor
+        if self._grid_spacing_world is None or sf <= 0:
+            return snap.grid_spacing_px(self._grid_spacing_mm, self._pdf_dpi), (0.0, 0.0)
+        o = self._world_to_img(0.0, 0.0)
+        return self._grid_spacing_world / sf, (o.x(), o.y())
 
     def edit_legend_title(self):
         if self._active is None:
@@ -734,6 +923,7 @@ class ImageViewer(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._push_undo()
             self.legend_title = dlg.title() or "Legend"
+            self.objects_changed.emit()
             self.update()
 
     @property
@@ -782,24 +972,44 @@ class ImageViewer(QWidget):
     # ------------------------------------------------------------------
 
     def open_in_new_tab(self, path: str) -> int:
-        """Open `path` as a brand-new tab. Returns tab index, or -1 on failure."""
-        idx = self.add_tab(file_path=path, activate=True)
-        if not self.load_file(path):
-            # Roll back: remove the failed tab
-            self.close_tab(idx)
-            return -1
-        # Refresh the label (may now reflect PDF page count etc.)
-        self.refresh_tab_label(idx)
+        """Open the PDF or image at `path` in a new tab; return its index.
+
+        A PDF is read into memory, so its file stays free to be saved over.
+        An image becomes a one-page PDF and opens unsaved: it gets a PDF file
+        of its own the first time it is saved.
+
+        Raises ValueError, saying why, if the file cannot be opened.
+        """
+        p = Path(path)
+        is_pdf = p.suffix.lower() == ".pdf"
+        try:
+            doc = (fitz.open("pdf", p.read_bytes()) if is_pdf
+                   else pages.image_pdf(path, pages.DEFAULT_DPI))
+        except (OSError, RuntimeError, fitz.mupdf.FzErrorBase) as e:
+            what = "a PDF" if is_pdf else "an image"
+            raise ValueError(f"{p.name} could not be read as {what}.\n\n{e}") from e
+        if is_pdf:
+            idx = self.open_document(doc, pages.DEFAULT_DPI, file_path=path)
+        else:
+            idx = self.open_document(doc, pages.DEFAULT_DPI, title=p.stem,
+                                     suggested_path=str(p.with_suffix(".pdf")))
+        if idx < 0:
+            raise ValueError(f"{p.name} opened, but its first page could not be drawn.")
         return idx
 
-    def open_blank_tab(self, doc, dpi: int, title: str) -> int:
-        """Open an in-memory PDF (a blank page) as a new, unsaved tab.
-        Returns the tab index, or -1 if the page could not be drawn."""
-        idx = self.add_tab(activate=True, title=title)
+    def open_document(self, doc, dpi: int, file_path: str = "", title: str = "",
+                      suggested_path: str = "") -> int:
+        """Open the PDF `doc` in a new tab, taking its markups over as
+        objects. `file_path` is the file it saves to; leave it empty for a
+        document not yet saved (a blank page, a converted image), with
+        `suggested_path` offered on its first save. Returns the tab index,
+        or -1 if the first page could not be drawn."""
+        idx = self.add_tab(file_path=file_path, activate=True, title=title)
         tab = self._tabs[idx]
         tab.pdf_dpi = dpi
         tab.pdf_doc = doc
-        tab.pdf_page_index = 0
+        tab.suggested_path = suggested_path
+        self._import_markups()
         if not self._render_pdf_page():
             self.close_tab(idx)
             return -1
@@ -807,52 +1017,94 @@ class ImageViewer(QWidget):
         self.refresh_tab_label(idx)
         return idx
 
-    def load_file(self, path: str) -> bool:
-        """Load `path` into the currently-active tab."""
-        if self._active is None:
-            # Create a tab implicitly
-            self.add_tab(file_path=path, activate=True)
-        else:
-            self._active.file_path = path
-        ok = self._load_pdf(path) if path.lower().endswith(".pdf") else self._load_image(path)
-        if ok:
-            self.fit_to_window()
-            if self._active is not None:
-                self.refresh_tab_label(self._active_idx)
-        return ok
+    def _import_markups(self):
+        """Take the PDF's markups over as objects (see core.pdf_import). They
+        are deleted from the in-memory document the page is rendered from,
+        so each is drawn once - as an editable object - and markups Vellum
+        cannot draw stay part of the rendered page."""
+        tab = self._active
+        tab.pages.clear()
+        for idx, imp in import_markups(tab.pdf_doc, tab.pdf_dpi).items():
+            self._apply_import(tab.page(idx), imp)
+        tab.baseline = self._pages_dict(tab)
 
-    def _load_image(self, path: str) -> bool:
-        px = QPixmap(path)
-        if px.isNull():
-            return False
-        if self._pdf_doc is not None:
-            self._pdf_doc.close()
-            self._pdf_doc = None
-        self._pixmap = px
-        return True
-
-    def _load_pdf(self, path: str) -> bool:
-        try:
-            doc = fitz.open(path)
-        except Exception:
-            return False
-        if self._pdf_doc is not None:
-            self._pdf_doc.close()
-        self._pdf_doc = doc
-        self._pdf_page_index = 0
-        return self._render_pdf_page()
+    def _apply_import(self, ps: PageState, imp: PageImport):
+        """Give page `ps` the objects, scale, origin and legend a page's
+        markups were imported as."""
+        ps.objects = imp.objects
+        if imp.scale is not None:
+            ps.scale_info = imp.scale
+        if imp.origin is not None:
+            ps.origin = imp.origin
+        ps.origin_world = imp.origin_world
+        ps.legend_title = imp.legend_title
+        ps.legend_visible = imp.legend_visible
+        for obj in ps.objects:
+            if obj.kind != "point":
+                self._recalculate_object(obj, ps.scale_info)
 
     def _render_pdf_page(self) -> bool:
         if self._pdf_doc is None:
             return False
         page = self._pdf_doc[self._pdf_page_index]
+        self._active.display_list = page.get_displaylist()
         mat = fitz.Matrix(self._pdf_dpi / 72, self._pdf_dpi / 72)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
+        pix = self._active.display_list.get_pixmap(matrix=mat, alpha=False)
         qimg = QImage.fromData(pix.tobytes("png"))
         if qimg.isNull():
             return False
         self._pixmap = QPixmap.fromImage(qimg)
+        self._sharp = None
         return True
+
+    def _view_key(self) -> tuple:
+        return (self._active, self._pdf_page_index, self._zoom, self._pan.x(), self._pan.y(),
+                self.width(), self.height(), self.devicePixelRatioF())
+
+    def _render_sharp(self):
+        """Redraw the part of the PDF page on screen from its vectors, at the
+        screen's own resolution. The page pixmap is a raster at pdf_dpi -
+        object coordinates are its pixels - so magnified it blurs and shrunk
+        it loses thin lines; this covers it, once the view has settled."""
+        tab = self._active
+        if tab is None or tab.display_list is None or self._pixmap is None:
+            return
+        top = self._canvas_top()
+        visible = QRectF(self._screen_to_img(QPointF(0, top)),
+                         self._screen_to_img(QPointF(self.width(), self.height())))
+        visible = visible.intersected(QRectF(self._pixmap.rect()))
+        if visible.isEmpty():
+            return
+        pt_per_px = 72.0 / self._pdf_dpi
+        clip = fitz.Rect(visible.left() * pt_per_px, visible.top() * pt_per_px,
+                         visible.right() * pt_per_px, visible.bottom() * pt_per_px)
+        scale = self._zoom * self.devicePixelRatioF() / pt_per_px    # pt -> device px
+        pix = tab.display_list.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                                          alpha=False)
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                     QImage.Format.Format_RGB888).copy()
+        # The pixmap covers whole device pixels: place it by its own extent.
+        px_per_dev = 1.0 / (scale * pt_per_px)
+        covers = QRectF(pix.x * px_per_dev, pix.y * px_per_dev,
+                        pix.width * px_per_dev, pix.height * px_per_dev)
+        self._sharp = (self._view_key(), covers, QPixmap.fromImage(img))
+        self.update()
+
+    def _paint_sharp(self, painter: QPainter):
+        """Draw the sharp redraw over the page pixmap, and ask for a new one
+        whenever the view has moved on from it."""
+        if self._active is None or self._active.display_list is None:
+            return
+        key = self._view_key()
+        sharp = self._sharp
+        if sharp is not None and sharp[0][:2] == key[:2]:
+            # Same page: even after a zoom it is closer than the raster.
+            covers, pm = sharp[1], sharp[2]
+            painter.drawPixmap(QRectF(self._img_to_screen(covers.topLeft()),
+                                      self._img_to_screen(covers.bottomRight())),
+                               pm, QRectF(pm.rect()))
+        if sharp is None or sharp[0] != key:
+            self._sharp_timer.start()
 
     def go_to_page(self, index: int):
         if self._pdf_doc is None:
@@ -871,6 +1123,113 @@ class ImageViewer(QWidget):
             # state_restored prompts the window to resync its panels.
             self.state_restored.emit()
             self.update()
+
+    # ------------------------------------------------------------------
+    # Page structure: move, insert, delete and relabel pages
+    # ------------------------------------------------------------------
+
+    def page_labels(self) -> List[str]:
+        """The label each page of the active document shows."""
+        doc = self._pdf_doc
+        return page_labels.resolve(page_labels.read(doc)) if doc is not None else []
+
+    def rearrange_pages(self, order: List[int]):
+        """Keep the active document's pages listed in `order`, in that
+        order: a permutation moves pages, a subset deletes the others. Each
+        page keeps its markups, scale, origin, undo history and label."""
+        tab = self._active
+        if tab is None or tab.pdf_doc is None or not order:
+            return
+        if order == list(range(len(tab.pdf_doc))):
+            return
+        if len(set(order)) != len(order):
+            raise ValueError("A page cannot be kept twice")
+        # Commits an open text edit to the page it belongs to, before the
+        # pages are renumbered under it.
+        self._cancel_transient_interactions()
+        carried = page_labels.read(tab.pdf_doc)
+        tab.pdf_doc.select(order)
+        page_labels.write(tab.pdf_doc, [carried[i] for i in order])
+        new_index = {old: new for new, old in enumerate(order)}
+        tab.pages = {new_index[i]: ps for i, ps in tab.pages.items() if i in new_index}
+        tab.snap_content = {new_index[i]: s for i, s in tab.snap_content.items()
+                            if i in new_index}
+        current = tab.pdf_page_index
+        if current in new_index:
+            tab.pdf_page_index = new_index[current]
+        else:
+            # Deleted: show the page that now sits where it was.
+            before = sum(1 for i in order if i < current)
+            tab.pdf_page_index = min(before, len(order) - 1)
+        self._after_pages_changed()
+
+    def insert_pages(self, src, at: int):
+        """Insert every page of the PDF `src` (fitz.Document) before page
+        `at` of the active document, and show the first of them. Markups
+        on `src` are taken over as objects at this document's resolution;
+        `src` loses them."""
+        tab = self._active
+        if tab is None or tab.pdf_doc is None or len(src) == 0:
+            return
+        self._cancel_transient_interactions()
+        doc = tab.pdf_doc
+        at = max(0, min(at, len(doc)))
+        n = len(src)
+        carried = page_labels.read(doc)
+        src_carried = page_labels.read(src)
+        imported = import_markups(src, tab.pdf_dpi)
+        doc.insert_pdf(src, start_at=at if at < len(doc) else -1)
+        page_labels.write(doc, carried[:at] + src_carried + carried[at:])
+
+        def shifted(d: dict) -> dict:
+            return {(i + n if i >= at else i): v for i, v in d.items()}
+        tab.pages = shifted(tab.pages)
+        tab.snap_content = shifted(tab.snap_content)
+        for i, imp in imported.items():
+            self._apply_import(tab.page(at + i), imp)
+        tab.pdf_page_index = at
+        self._after_pages_changed()
+
+    def set_page_label(self, index: int, label: Optional[str]):
+        """Label page `index` of the active document `label`; None to
+        continue the numbering of the page before it. Pages after it that
+        have no label of their own continue from it."""
+        doc = self._pdf_doc
+        if doc is None or not 0 <= index < len(doc):
+            return
+        carried = page_labels.read(doc)
+        carried[index] = label
+        page_labels.write(doc, carried)
+        self._after_pages_changed(render=False)
+
+    def reset_page_labels(self):
+        """Number the active document's pages 1, 2, 3... by position."""
+        doc = self._pdf_doc
+        if doc is None:
+            return
+        page_labels.write(doc, [None] * len(doc))
+        self._after_pages_changed(render=False)
+
+    def _after_pages_changed(self, render: bool = True):
+        tab = self._active
+        tab.structure_changed = True
+        if render:
+            self._search_hit = None
+            self._render_pdf_page()
+        self.refresh_tab_label(self._active_idx)
+        self.pages_changed.emit()
+        self.state_restored.emit()
+        self.update()
+
+    def markup_summary(self) -> Tuple[int, int]:
+        """The active document's (objects on all pages, pages with a scale
+        set)."""
+        tab = self._active
+        if tab is None:
+            return 0, 0
+        objects = sum(len(ps.objects) for ps in tab.pages.values())
+        scaled = sum(1 for ps in tab.pages.values() if ps.scale_info.unit != "px")
+        return objects, scaled
 
     # ------------------------------------------------------------------
     # View helpers
@@ -985,19 +1344,97 @@ class ImageViewer(QWidget):
         x0 = cx - self._pan.x() * self._zoom
         y0 = cy - self._pan.y() * self._zoom
         dest = QRectF(x0, y0, iw * self._zoom, ih * self._zoom)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawPixmap(dest, self._pixmap, QRectF(self._pixmap.rect()))
+        self._paint_sharp(painter)
+        self._paint_grid(painter)
 
+        self._paint_search_hit(painter)
         self._paint_origin(painter)
         if self._show_objects:
-            self._paint_contours(painter)
             self._paint_objects(painter)
         self._paint_temp(painter)
+        self._paint_snap_marker(painter)
         self._paint_zoom_rect(painter)
         self._paint_box_select(painter)
 
         if self._show_objects:
             self._paint_legend(painter)
 
+        painter.restore()
+
+    def _paint_grid(self, painter: QPainter):
+        """The snap grid across the page, under everything drawn on it."""
+        if not self._grid_visible:
+            return
+        step, (ox, oy) = self._grid()
+        step *= max(1, math.ceil(_GRID_MIN_GAP / (step * self._zoom)))
+        top = self._canvas_top()
+        visible = QRectF(self._screen_to_img(QPointF(0, top)),
+                         self._screen_to_img(QPointF(self.width(), self.height())))
+        visible = visible.intersected(QRectF(self._pixmap.rect()))
+        if visible.isEmpty():
+            return
+        color = QColor(_SKELETON_COLOR)
+        color.setAlphaF(_GRID_ALPHA)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(QPen(color, 1))
+        for i in range(math.ceil((visible.left() - ox) / step),
+                       math.floor((visible.right() - ox) / step) + 1):
+            x = ox + i * step
+            painter.drawLine(self._img_to_screen(QPointF(x, visible.top())),
+                             self._img_to_screen(QPointF(x, visible.bottom())))
+        for i in range(math.ceil((visible.top() - oy) / step),
+                       math.floor((visible.bottom() - oy) / step) + 1):
+            y = oy + i * step
+            painter.drawLine(self._img_to_screen(QPointF(visible.left(), y)),
+                             self._img_to_screen(QPointF(visible.right(), y)))
+        painter.restore()
+
+    def _paint_snap_marker(self, painter: QPainter):
+        """Mark the point a click would land on, shaped by what it snapped to:
+        square for a vertex, triangle for a midpoint, cross for a point on a
+        line, plus for a grid intersection."""
+        hit = self._snap_hit
+        if hit is None or self._shift_locked() or not (
+                self.current_tool not in _NON_PLACING_TOOLS or self._vtx_drag_active):
+            return
+        sp = self._img_to_screen(QPointF(hit[0], hit[1]))
+        x, y, r = sp.x(), sp.y(), _SNAP_MARK_R
+        painter.save()
+        painter.setPen(QPen(QColor(T.MARK_SNAP), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        kind = hit[2]
+        if kind == "vertex":
+            painter.drawRect(QRectF(x - r, y - r, 2 * r, 2 * r))
+        elif kind == "midpoint":
+            painter.drawPolygon(QPolygonF([QPointF(x, y - r), QPointF(x + r, y + r),
+                                           QPointF(x - r, y + r)]))
+        elif kind == "edge":
+            painter.drawLine(QPointF(x - r, y - r), QPointF(x + r, y + r))
+            painter.drawLine(QPointF(x - r, y + r), QPointF(x + r, y - r))
+        else:
+            painter.drawLine(QPointF(x - r, y), QPointF(x + r, y))
+            painter.drawLine(QPointF(x, y - r), QPointF(x, y + r))
+        painter.restore()
+
+    def _paint_search_hit(self, painter: QPainter):
+        hit = self._search_hit
+        if hit is None or hit[0] is not self._active or hit[1] != self._pdf_page_index:
+            return
+        x0, y0, x1, y1 = hit[2]
+        # A little margin so the outline does not sit on the glyphs.
+        pad = _SEARCH_PAD_PX
+        rect = QRectF(self._img_to_screen(QPointF(x0, y0)),
+                      self._img_to_screen(QPointF(x1, y1))).normalized()
+        rect.adjust(-pad, -pad, pad, pad)
+        fill = QColor(T.MARK_SELECTED)
+        fill.setAlphaF(_SEARCH_FILL_ALPHA)
+        painter.save()
+        painter.setPen(QPen(QColor(T.MARK_SELECTED), 2))
+        painter.setBrush(QBrush(fill))
+        painter.drawRect(rect)
         painter.restore()
 
     def _paint_origin(self, painter: QPainter):
@@ -1007,20 +1444,78 @@ class ImageViewer(QWidget):
         painter.drawLine(x - 12, y, x + 12, y)
         painter.drawLine(x, y - 12, x, y + 12)
 
-    def _obj_pen(self, obj: DiagramObject, selected: bool) -> QPen:
-        """Stroke pen for a line-based object, honoring its color, line width,
-        and line style (selection overrides the color)."""
-        color = _SEL_COLOR if selected else (
+    @staticmethod
+    def _width_img(obj: DiagramObject) -> float:
+        """An object's line width in image pixels (2 if unset)."""
+        return obj.line_width if obj.line_width and obj.line_width > 0 else 2.0
+
+    def _screen_width(self, width_img: float) -> float:
+        """A line width on the page (image px) at the current zoom, as a PDF
+        viewer draws it, but never under one screen pixel so a line stays
+        visible zoomed right out."""
+        return max(1.0, width_img * self._zoom)
+
+    def _obj_pen(self, obj: DiagramObject, selected: bool,
+                 width_img: Optional[float] = None) -> QPen:
+        """Stroke pen for a line-based object, honoring its color, opacity,
+        line width and line style (selection overrides the color)."""
+        color = QColor(_SEL_COLOR if selected else (
             QColor(obj.color) if obj.color else _KIND_COLOR.get(obj.kind, _LABEL_COLOR)
-        )
-        width = obj.line_width if obj.line_width and obj.line_width > 0 else 2.0
-        pen = QPen(color, width)
+        ))
+        color.setAlphaF(max(0.0, min(1.0, obj.opacity)))
+        pen = QPen(color, self._screen_width(
+            width_img if width_img is not None else self._width_img(obj)))
         pen.setStyle(_PEN_STYLES.get(obj.line_style, Qt.PenStyle.SolidLine))
+        # PDF's default caps and joins, which the exported markups use.
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        pen.setMiterLimit(_MITER_LIMIT)
         return pen
 
+    @staticmethod
+    def _fill_brush(obj: DiagramObject) -> QBrush:
+        if not obj.fill_color:
+            return QBrush(Qt.BrushStyle.NoBrush)
+        color = QColor(obj.fill_color)
+        color.setAlphaF(max(0.0, min(1.0, obj.fill_opacity)))
+        return QBrush(color)
+
+    def _screen_box(self, obj: DiagramObject) -> QRectF:
+        """The box an object's first two points span, on screen."""
+        return QRectF(self._img_to_screen(QPointF(*obj.points[0])),
+                      self._img_to_screen(QPointF(*obj.points[1]))).normalized()
+
+    def _paint_line_end(self, painter: QPainter, kind: str, tip, tail,
+                        width_img: float, pen: QPen):
+        """An open or closed arrowhead at `tip` (image px), as exported."""
+        if kind not in ("OpenArrow", "ClosedArrow"):
+            return
+        left, right = arrowhead(tuple(tip), tuple(tail), width_img)
+        pts = QPolygonF([self._img_to_screen(QPointF(*p)) for p in (left, tip, right)])
+        solid = QPen(pen)
+        solid.setStyle(Qt.PenStyle.SolidLine)
+        painter.setPen(solid)
+        if kind == "OpenArrow":
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolyline(pts)
+        else:
+            painter.setBrush(QBrush(pen.color()))
+            painter.drawPolygon(pts)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
     def _paint_objects(self, painter: QPainter):
+        # Objects are drawn in list order, so later ones lie on top. A merged
+        # contour boundary goes in at the layer of its topmost contour.
+        contour_idx = [i for i, o in enumerate(self.objects) if o.is_contour and not o.hidden]
+        rings_at: dict = {}
+        for g in self._contour_groups():
+            rings_at.setdefault(contour_idx[g["top"]], []).append(g)
         for i, obj in enumerate(self.objects):
+            if obj.hidden:
+                continue
             selected = i in self._selection
+            if i in rings_at:
+                self._paint_contours(painter, rings_at[i])
 
             if obj.kind == "point":
                 self._paint_point(painter, obj, i, selected)
@@ -1036,10 +1531,20 @@ class ImageViewer(QWidget):
                 self._paint_ellipse(painter, obj, selected)
             elif obj.kind == "textbox":
                 self._paint_textbox(painter, obj, selected)
+            elif obj.kind == "callout":
+                self._paint_callout(painter, obj, selected)
+            elif obj.kind == "arrow":
+                self._paint_arrow(painter, obj, selected)
+            elif obj.kind == "rectangle":
+                self._paint_rectangle(painter, obj, selected)
+            elif obj.kind == "arc":
+                self._paint_arc(painter, obj, selected)
+            elif obj.kind == "image":
+                self._paint_image(painter, obj, selected)
             elif obj.kind in ("polyline_contour", "point_contour"):
                 self._paint_contour_skeleton(painter, obj, selected)
 
-            if selected and obj.kind not in ("point", "point_contour"):
+            if selected and obj.kind not in ("point", "point_contour") and not obj.locked:
                 self._paint_vertex_handles(painter, obj.points)
 
     def _label_color(self, obj: DiagramObject, selected: bool) -> QColor:
@@ -1098,8 +1603,9 @@ class ImageViewer(QWidget):
         sp1 = self._img_to_screen(QPointF(*obj.points[1]))
         painter.setPen(self._obj_pen(obj, selected))
         painter.drawLine(sp0, sp1)
-        mid = QPointF((sp0.x() + sp1.x()) / 2, (sp0.y() + sp1.y()) / 2)
-        self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Line", selected)
+        if obj.is_measurement:
+            mid = QPointF((sp0.x() + sp1.x()) / 2, (sp0.y() + sp1.y()) / 2)
+            self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Line", selected)
 
     def _paint_angle(self, painter, obj, selected):
         if len(obj.points) < 3:
@@ -1115,25 +1621,34 @@ class ImageViewer(QWidget):
             return
         pen = self._obj_pen(obj, selected)
         sps = [self._img_to_screen(QPointF(*p)) for p in obj.points]
-        fill = QColor(pen.color())
-        fill.setAlpha(40)
-        painter.setBrush(QBrush(fill))
+        if obj.fill_color:
+            painter.setBrush(self._fill_brush(obj))
+        elif obj.is_measurement:
+            # An area measurement is tinted with its own colour.
+            fill = QColor(pen.color())
+            fill.setAlpha(40)
+            painter.setBrush(QBrush(fill))
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(pen)
         painter.drawPolygon(QPolygonF(sps))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        cx = sum(s.x() for s in sps) / len(sps)
-        cy = sum(s.y() for s in sps) / len(sps)
-        self._paint_obj_label(painter, QPointF(cx + 5, cy), obj, "Polygon", selected)
+        if obj.is_measurement:
+            cx = sum(s.x() for s in sps) / len(sps)
+            cy = sum(s.y() for s in sps) / len(sps)
+            self._paint_obj_label(painter, QPointF(cx + 5, cy), obj, "Polygon", selected)
 
     def _paint_polyline(self, painter, obj, selected):
         if len(obj.points) < 2:
             return
         sps = [self._img_to_screen(QPointF(*p)) for p in obj.points]
         painter.setPen(self._obj_pen(obj, selected))
-        for i in range(len(sps) - 1):
-            painter.drawLine(sps[i], sps[i + 1])
-        mid = sps[len(sps) // 2]
-        self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Polyline", selected)
+        # One path, so a see-through line does not darken where it turns.
+        painter.drawPolyline(QPolygonF(sps))
+        if obj.is_measurement:
+            mid = sps[len(sps) // 2]
+            self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Polyline",
+                                  selected)
 
     def _paint_ellipse(self, painter, obj, selected):
         if len(obj.points) < 2:
@@ -1141,29 +1656,106 @@ class ImageViewer(QWidget):
         sp0 = self._img_to_screen(QPointF(*obj.points[0]))
         sp1 = self._img_to_screen(QPointF(*obj.points[1]))
         rect = QRectF(sp0, sp1).normalized()
-        # thin dashed bounding box
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(_SEL_COLOR if selected else _BBOX_COLOR, 1, Qt.PenStyle.DashLine))
-        painter.drawRect(rect)
+        if obj.is_measurement:
+            # thin dashed bounding box
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(_SEL_COLOR if selected else _BBOX_COLOR, 1, Qt.PenStyle.DashLine))
+            painter.drawRect(rect)
         # the ellipse itself
+        painter.setBrush(self._fill_brush(obj))
         painter.setPen(self._obj_pen(obj, selected))
         painter.drawEllipse(rect)
-        self._paint_obj_label(painter, QPointF(rect.center().x() + 5, rect.top() - 5),
-                              obj, "Ellipse", selected)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if obj.is_measurement:
+            self._paint_obj_label(painter, QPointF(rect.center().x() + 5, rect.top() - 5),
+                                  obj, "Ellipse", selected)
+
+    def _paint_arrow(self, painter, obj, selected):
+        if len(obj.points) < 2:
+            return
+        p0, p1 = obj.points[:2]
+        pen = self._obj_pen(obj, selected)
+        painter.setPen(pen)
+        painter.drawLine(self._img_to_screen(QPointF(*p0)), self._img_to_screen(QPointF(*p1)))
+        ends = (list(obj.line_ends) + ["None", "None"])[:2]
+        w = self._width_img(obj)
+        self._paint_line_end(painter, ends[0], p0, p1, w, pen)
+        self._paint_line_end(painter, ends[1], p1, p0, w, pen)
+
+    def _paint_rectangle(self, painter, obj, selected):
+        if len(obj.points) < 2:
+            return
+        painter.setBrush(self._fill_brush(obj))
+        painter.setPen(self._obj_pen(obj, selected))
+        painter.drawRect(self._screen_box(obj))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _paint_arc(self, painter, obj, selected):
+        if len(obj.points) < 2:
+            return
+        (ax, ay), (bx, by) = obj.points[:2]
+        pts = arc_points((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)),
+                         obj.start_angle, obj.end_angle)
+        painter.setPen(self._obj_pen(obj, selected))
+        painter.drawPolyline(QPolygonF([self._img_to_screen(QPointF(x, y)) for x, y in pts]))
+
+    def _paint_image(self, painter, obj, selected):
+        if len(obj.points) < 2:
+            return
+        rect = self._screen_box(obj)
+        pm = self._image_pixmap(obj)
+        if pm is not None:
+            painter.save()
+            painter.setOpacity(max(0.0, min(1.0, obj.opacity)))
+            painter.drawPixmap(rect, pm, QRectF(pm.rect()))
+            painter.restore()
+        if selected or pm is None:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(_SEL_COLOR if selected else _BBOX_COLOR, 1, Qt.PenStyle.DashLine))
+            painter.drawRect(rect)
+
+    def _image_pixmap(self, obj: DiagramObject) -> Optional[QPixmap]:
+        """The decoded picture of an image markup, decoded once per change."""
+        key = hash(obj.image)
+        cached = self._image_cache.get(obj.uid)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        img = QImage.fromData(base64.b64decode(obj.image)) if obj.image else QImage()
+        pm = None if img.isNull() else QPixmap.fromImage(img)
+        self._image_cache[obj.uid] = (key, pm)
+        return pm
+
+    def _paint_callout(self, painter, obj, selected):
+        if len(obj.points) < 4:
+            return
+        self._paint_text_box(painter, obj, self._screen_box(obj), selected)
+        tip, knee, end = callout_leader(obj.points)
+        leader = [tip, knee, end] if knee != end else [tip, end]
+        # With no border the leader still shows, 1 pt wide, as Bluebeam draws it.
+        w = self._width_img(obj) if obj.border else self._pdf_dpi / 72.0
+        pen = self._obj_pen(obj, selected, w)
+        pen.setStyle(Qt.PenStyle.SolidLine)
+        painter.setPen(pen)
+        painter.drawPolyline(QPolygonF([self._img_to_screen(QPointF(*p)) for p in leader]))
+        self._paint_line_end(painter, (list(obj.line_ends) or ["OpenArrow"])[0],
+                             tip, leader[1], w, pen)
 
     def _paint_textbox(self, painter, obj, selected):
         if len(obj.points) < 2:
             return
-        sp0 = self._img_to_screen(QPointF(*obj.points[0]))
-        sp1 = self._img_to_screen(QPointF(*obj.points[1]))
-        rect = QRectF(sp0, sp1).normalized()
+        self._paint_text_box(painter, obj, self._screen_box(obj), selected)
 
+    def _paint_text_box(self, painter, obj, rect: QRectF, selected: bool):
+        """The box and text of a text box or callout."""
         # fill (optional)
-        if obj.fill_color:
-            painter.setBrush(QBrush(QColor(obj.fill_color)))
+        painter.setBrush(self._fill_brush(obj))
+        if obj.border:
+            painter.setPen(self._obj_pen(obj, selected))
+        elif selected:
+            # No border of its own: outline the selection so the box shows.
+            painter.setPen(QPen(_SEL_COLOR, 1, Qt.PenStyle.DashLine))
         else:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(self._obj_pen(obj, selected))
+            painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRect(rect)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -1204,7 +1796,7 @@ class ImageViewer(QWidget):
     def _paint_contour_skeleton(self, painter, obj, selected):
         """Thin dashed defining geometry (polyline or single point) of a contour
         object, so it is visible and selectable. The contour rings themselves are
-        drawn separately (merged) in _paint_contours. Hidden along with the labels
+        drawn merged, by _paint_contours. Hidden along with the labels
         unless the object is selected, so the selection stays visible."""
         if not obj.points:
             return
@@ -1247,10 +1839,34 @@ class ImageViewer(QWidget):
         tool    = self.current_tool
         preview = self._preview_screen_pt()
 
-        if tool == Tool.ADD_LINE:
+        if tool in (Tool.ADD_LINE, Tool.ADD_ARROW):
             if len(pts_screen) == 1 and preview:
                 painter.setPen(QPen(_PREVIEW_COLOR, 1, Qt.PenStyle.DashLine))
                 painter.drawLine(pts_screen[0], preview)
+
+        elif tool == Tool.ADD_ARC and preview:
+            painter.setPen(QPen(_PREVIEW_COLOR, 1, Qt.PenStyle.DashLine))
+            if len(pts_screen) == 1:
+                painter.drawLine(pts_screen[0], preview)
+            elif len(pts_screen) == 2:
+                arc = _arc_through(*[(p.x(), p.y()) for p in (*pts_screen, preview)])
+                if arc is None:
+                    painter.drawPolyline(QPolygonF([*pts_screen, preview]))
+                else:
+                    (x0, y0), (x1, y1) = arc[0]
+                    painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in
+                                                    arc_points((x0, y0, x1, y1), arc[1], arc[2])]))
+
+        elif tool == Tool.ADD_CALLOUT and preview:
+            painter.setPen(QPen(_PREVIEW_COLOR, 1, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if len(pts_screen) == 1:
+                painter.drawLine(pts_screen[0], preview)
+            elif len(pts_screen) == 2:
+                painter.drawRect(QRectF(pts_screen[1], preview).normalized())
+                tip, knee, end = self._callout_knee(
+                    pts_screen[0], pts_screen[1], preview, landing=_CALLOUT_LANDING_PT)
+                painter.drawPolyline(QPolygonF([QPointF(*tip), QPointF(*knee), QPointF(*end)]))
 
         elif tool == Tool.ADD_ANGLE:
             painter.setPen(QPen(_KIND_COLOR["angle"], 2))
@@ -1292,7 +1908,7 @@ class ImageViewer(QWidget):
             for i, sp in enumerate(pts_screen):
                 painter.drawText(QPointF(sp.x() + 7, sp.y() - 4), str(i + 1))
 
-        elif tool in (Tool.ADD_ELLIPSE, Tool.ADD_TEXTBOX):
+        elif tool in (Tool.ADD_ELLIPSE, Tool.ADD_TEXTBOX, Tool.ADD_RECTANGLE, Tool.ADD_IMAGE):
             if len(pts_screen) == 1 and preview:
                 rect = QRectF(pts_screen[0], preview).normalized()
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1341,7 +1957,7 @@ class ImageViewer(QWidget):
         avoid recomputing shapely unions on every repaint."""
         sig = [round(self.scale_info.scale_factor, 9)]
         for obj in self.objects:
-            if not obj.is_contour:
+            if not obj.is_contour or obj.hidden:
                 continue
             sig.append((
                 obj.kind,
@@ -1356,7 +1972,7 @@ class ImageViewer(QWidget):
     def _contour_groups(self) -> list:
         sig = self._contour_signature()
         if sig != self._contour_cache_sig:
-            contour_objs = [o for o in self.objects if o.is_contour]
+            contour_objs = [o for o in self.objects if o.is_contour and not o.hidden]
             self._contour_cache = contours.build_contour_groups(
                 contour_objs, self.scale_info.scale_factor,
                 default_color=T.contour(0),
@@ -1368,17 +1984,17 @@ class ImageViewer(QWidget):
         poly = QPolygonF([self._img_to_screen(QPointF(x, y)) for x, y in ring_pts])
         painter.drawPolyline(poly)
 
-    def _paint_contours(self, painter: QPainter):
-        groups = self._contour_groups()
-        if not groups:
-            return
+    def _paint_contours(self, painter: QPainter, groups: list):
+        painter.save()
         painter.setBrush(Qt.BrushStyle.NoBrush)   # no fill, line only
         for g in groups:
-            painter.setPen(QPen(QColor(g["color"]), g.get("width", 2)))
+            painter.setPen(QPen(QColor(g["color"]),
+                                self._screen_width(float(g.get("width", 2) or 2))))
             for exterior, interiors in g["polygons"]:
                 self._draw_ring(painter, exterior)
                 for hole in interiors:
                     self._draw_ring(painter, hole)
+        painter.restore()
 
     def _paint_legend(self, painter: QPainter):
         self._legend_rect = None
@@ -1452,13 +2068,72 @@ class ImageViewer(QWidget):
             QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier
         )
 
-    def _apply_snap(self, img_pos: QPointF) -> QPointF:
-        if self._shift_pressed() and self._temp:
+    def _shift_locked(self) -> bool:
+        """True while Shift is locking the next point of the shape being drawn."""
+        return (self._shift_pressed() and bool(self._temp)
+                and self.current_tool in _LOCKABLE_TOOLS)
+
+    def _placement(self, img_pos: QPointF) -> Tuple[QPointF, Optional[tuple]]:
+        """Where a point clicked at `img_pos` lands, and the snap target it
+        landed on (None if it did not snap). Shift's lock wins over snapping."""
+        if self._shift_locked():
             base = QPointF(self._temp[-1].x, self._temp[-1].y)
-            if self.current_tool == Tool.ADD_ELLIPSE:
-                return _square_box(base, img_pos)
-            return _snap_cardinal(base, img_pos)
-        return img_pos
+            if self.current_tool in (Tool.ADD_ELLIPSE, Tool.ADD_RECTANGLE):
+                return _square_box(base, img_pos), None
+            return _snap_cardinal(base, img_pos), None
+        hit = self._snap_target(img_pos)
+        return (QPointF(hit[0], hit[1]) if hit else img_pos), hit
+
+    def _apply_snap(self, img_pos: QPointF) -> QPointF:
+        return self._placement(img_pos)[0]
+
+    def _snap_target(self, img_pos: QPointF, exclude: int = -1) -> Optional[tuple]:
+        """The snap target for `img_pos` as (x, y, kind), or None. A content
+        or markup target within the snap radius wins over the grid; the grid
+        always has one. `exclude` is an object being edited, which must not
+        snap to itself."""
+        if self._pixmap is None:
+            return None
+        x, y = img_pos.x(), img_pos.y()
+        indexes = []
+        if self._snap_to_content:
+            content = self._content_snap_index()
+            if content is not None:
+                indexes.append(content)
+        if self._snap_to_markup:
+            indexes.append(self._markup_snap_index(exclude))
+        hit = snap.find_snap(x, y, _SNAP_R / self._zoom, indexes) if indexes else None
+        if hit is None and self._snap_to_grid:
+            step, origin = self._grid()
+            gx, gy = snap.nearest_grid(x, y, step, origin)
+            hit = (gx, gy, "grid")
+        return hit
+
+    def _content_snap_index(self):
+        """Snap targets from the current PDF page's drawing, built on first
+        use (a large drawing takes a moment). None for an image."""
+        tab = self._active
+        if tab is None or tab.pdf_doc is None:
+            return None
+        index = tab.snap_content.get(tab.pdf_page_index)
+        if index is None:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                index = snap.content_index(tab.pdf_doc[tab.pdf_page_index], tab.pdf_dpi)
+            finally:
+                QApplication.restoreOverrideCursor()
+            tab.snap_content[tab.pdf_page_index] = index
+        return index
+
+    def _markup_snap_index(self, exclude: int):
+        """Snap targets from the page's objects. Rebuilt only when an object's
+        geometry has changed: building is far slower than this comparison."""
+        sig = (exclude, tuple(
+            (o.kind, o.hidden, o.start_angle, o.end_angle, tuple(map(tuple, o.points)))
+            for o in self.objects))
+        if self._markup_snap is None or self._markup_snap[0] != sig:
+            self._markup_snap = (sig, snap.markup_index(self.objects, exclude))
+        return self._markup_snap[1]
 
     # ------------------------------------------------------------------
     # Tool selection
@@ -1476,6 +2151,7 @@ class ImageViewer(QWidget):
         self._box_sel_base    = set()
         self.current_tool = tool
         self._temp.clear()
+        self._snap_hit = None
         self._update_cursor_for_pos()
         self.update()
 
@@ -1530,9 +2206,15 @@ class ImageViewer(QWidget):
     def mouseMoveEvent(self, event):
         pos = QPointF(event.position())
 
+        snap_moved = False
         if self._pixmap is not None:
             self._mouse_img = self._screen_to_img(pos)
-            wx, wy = self.img_to_world(self._mouse_img)
+            shown, hit = self._mouse_img, None
+            if self.current_tool not in _NON_PLACING_TOOLS:
+                shown, hit = self._placement(self._mouse_img)
+            snap_moved = hit != self._snap_hit
+            self._snap_hit = hit
+            wx, wy = self.img_to_world(shown)
             self.mouse_world_pos.emit(wx, wy)
             self._emit_live_measure()
 
@@ -1556,10 +2238,15 @@ class ImageViewer(QWidget):
             new_pt = QPointF(ox + dx, oy + dy)
             # Shift while resizing an ellipse keeps it a circle: constrain the
             # dragged corner square relative to the (fixed) opposite corner.
-            if (obj.kind == "ellipse" and self._shift_pressed()
+            if (obj.kind in ("ellipse", "rectangle") and self._shift_pressed()
                     and len(self._vtx_drag_start_pts) == 2):
                 fx, fy = self._vtx_drag_start_pts[1 - self._vtx_drag_vtx]
                 new_pt = _square_box(QPointF(fx, fy), new_pt)
+                self._snap_hit = None
+            else:
+                self._snap_hit = self._snap_target(new_pt, exclude=self._vtx_drag_obj)
+                if self._snap_hit is not None:
+                    new_pt = QPointF(self._snap_hit[0], self._snap_hit[1])
             obj.points[self._vtx_drag_vtx] = [new_pt.x(), new_pt.y()]
             self._recalculate_object(obj)
             self.update()
@@ -1571,21 +2258,22 @@ class ImageViewer(QWidget):
                 if self._sel_press_obj not in self._selection:
                     self._selection = {self._sel_press_obj}
                     self.selection_changed.emit(sorted(self._selection))
-                self._sel_drag_snap = self._snapshot()
-                self._sel_drag_start = self._screen_to_img(self._sel_press_pos)
                 self._sel_drag_start_pts = {
                     i: [list(p) for p in self.objects[i].points]
-                    for i in self._selection
+                    for i in self._selection if not self.objects[i].locked
                 }
-                self._sel_drag_active = True
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                # With only locked objects to drag, the press stays a click.
+                if self._sel_drag_start_pts:
+                    self._sel_drag_snap = self._snapshot()
+                    self._sel_drag_start = self._screen_to_img(self._sel_press_pos)
+                    self._sel_drag_active = True
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
             if self._sel_drag_active:
                 img_pos = self._screen_to_img(pos)
                 dx = img_pos.x() - self._sel_drag_start.x()
                 dy = img_pos.y() - self._sel_drag_start.y()
-                for i in self._selection:
-                    orig = self._sel_drag_start_pts[i]
+                for i, orig in self._sel_drag_start_pts.items():
                     self.objects[i].points = [[x + dx, y + dy] for x, y in orig]
                     if self.objects[i].kind != "point":
                         self._recalculate_object(self.objects[i])
@@ -1604,7 +2292,7 @@ class ImageViewer(QWidget):
         # preview to refresh — idle hover (no in-progress object) doesn't change
         # the canvas, so repainting the whole image every mouse move is wasteful.
         self._update_cursor_for_pos(pos)
-        if self._temp:
+        if self._temp or snap_moved:
             self.update()
 
     def mouseReleaseEvent(self, event):
@@ -1624,6 +2312,7 @@ class ImageViewer(QWidget):
             self._vtx_drag_active = False
             self._vtx_drag_vtx    = -1
             self._vtx_drag_start_pts = []
+            self._snap_hit = None
             self.objects_changed.emit()
             self._update_cursor_for_pos(QPointF(event.position()))
             self.update()
@@ -1661,10 +2350,18 @@ class ImageViewer(QWidget):
             if self._legend_rect is not None and self._legend_rect.contains(pos):
                 self.edit_legend_title()
                 return
-            # Double-click a text box to edit its text in place.
+            # Double-click a text box to edit its text in place, anything
+            # else to show its properties.
             hit = self._hit_object(pos)
-            if hit >= 0 and self.objects[hit].kind == "textbox":
+            if hit >= 0 and self.objects[hit].kind in ("textbox", "callout"):
                 self._begin_inline_text_edit(hit)
+                return
+            if hit >= 0:
+                if self._selection != {hit}:
+                    self._selection = {hit}
+                    self.selection_changed.emit([hit])
+                    self.update()
+                self.properties_requested.emit()
                 return
         # The first click of the double-click already added a point via mousePressEvent.
         # Finish with that point included.
@@ -1772,7 +2469,8 @@ class ImageViewer(QWidget):
         self.update()
 
     def select_all(self):
-        self._selection = set(range(len(self.objects)))
+        """Select every object drawn; hidden ones are left out."""
+        self._selection = {i for i, o in enumerate(self.objects) if not o.hidden}
         self.selection_changed.emit(sorted(self._selection))
         self.update()
 
@@ -1853,12 +2551,13 @@ class ImageViewer(QWidget):
 
     def _nudge_selection(self, dx: float, dy: float, autorepeat: bool = False):
         """Shift selected objects by (dx, dy) image pixels. One undo per burst."""
-        if not self._selection or (dx == 0.0 and dy == 0.0):
+        movable = [i for i in self._selection if not self.objects[i].locked]
+        if not movable or (dx == 0.0 and dy == 0.0):
             return
         if not self._nudge_burst_active:
             self._push_undo()
             self._nudge_burst_active = True
-        for i in self._selection:
+        for i in movable:
             obj = self.objects[i]
             obj.points = [[x + dx, y + dy] for x, y in obj.points]
             if obj.kind != "point":
@@ -1934,16 +2633,8 @@ class ImageViewer(QWidget):
     # ------------------------------------------------------------------
 
     def _left_click(self, screen_pos: QPointF):
-        img_pos = self._screen_to_img(screen_pos)
+        img_pos = self._apply_snap(self._screen_to_img(screen_pos))
         tool    = self.current_tool
-
-        snapping_tools = {
-            Tool.ADD_LINE, Tool.ADD_ANGLE, Tool.ADD_POLYGON, Tool.ADD_POLYLINE,
-            Tool.ADD_POLYLINE_CONTOUR, Tool.ADD_ELLIPSE,
-            Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS,
-        }
-        if self._shift_pressed() and self._temp and tool in snapping_tools:
-            img_pos = self._apply_snap(img_pos)
 
         img_pt = Point(img_pos.x(), img_pos.y())
 
@@ -1967,7 +2658,7 @@ class ImageViewer(QWidget):
             result = self._ask_name_and_color("point")
             if result is None:
                 return
-            name, color, _lw, _ls = result
+            name, color, _lw, _ls, _opts = result
             self._push_undo()
             obj = DiagramObject(
                 kind="point", name=name, color=color,
@@ -2002,6 +2693,20 @@ class ImageViewer(QWidget):
             self._temp.append(img_pt)
             if len(self._temp) == 2:
                 self._finish_textbox()
+            self.update()
+
+        elif tool in (Tool.ADD_ARROW, Tool.ADD_RECTANGLE, Tool.ADD_IMAGE):
+            self._temp.append(img_pt)
+            if len(self._temp) == 2:
+                {Tool.ADD_ARROW: self._finish_arrow,
+                 Tool.ADD_RECTANGLE: self._finish_rectangle,
+                 Tool.ADD_IMAGE: self._finish_image}[tool]()
+            self.update()
+
+        elif tool in (Tool.ADD_ARC, Tool.ADD_CALLOUT):
+            self._temp.append(img_pt)
+            if len(self._temp) == 3:
+                (self._finish_arc if tool == Tool.ADD_ARC else self._finish_callout)()
             self.update()
 
         elif tool in (Tool.ADD_POLYGON, Tool.ADD_POLYLINE, Tool.ADD_POLYLINE_CONTOUR):
@@ -2095,6 +2800,8 @@ class ImageViewer(QWidget):
 
         picked: set = set()
         for i, obj in enumerate(self.objects):
+            if obj.hidden:
+                continue
             for px, py in obj.points:
                 if x_min <= px <= x_max and y_min <= py <= y_max:
                     picked.add(i)
@@ -2120,7 +2827,10 @@ class ImageViewer(QWidget):
         if vtx_obj >= 0:
             obj = self.objects[vtx_obj]
             min_verts = 3 if obj.kind == "polygon" else 2
-            if len(obj.points) > min_verts:
+            # Only a vertex list can lose a point; a box's corners or a
+            # callout's leader cannot.
+            if obj.kind in ("polygon", "polyline", "polyline_contour") \
+                    and len(obj.points) > min_verts:
                 menu = QMenu(self)
                 menu.addAction("Delete Vertex", lambda: self._delete_vertex(vtx_obj, vtx_idx))
                 menu.exec(self.mapToGlobal(screen_pos.toPoint()))
@@ -2146,7 +2856,7 @@ class ImageViewer(QWidget):
         sel  = sorted(self._selection)
 
         if len(sel) == 1:
-            menu.addAction("Edit…", lambda: self._open_edit_dialog(sel[0]))
+            menu.addAction("Properties", self.properties_requested.emit)
             menu.addAction("Copy Coordinates", lambda: self._copy_coordinates(sel[0]))
             menu.addSeparator()
 
@@ -2161,6 +2871,10 @@ class ImageViewer(QWidget):
 
         if sel:
             menu.addSeparator()
+            self.add_format_actions(menu, sel)
+            menu.addSeparator()
+            self.add_lock_actions(menu, sel)
+            menu.addAction("Hide", lambda: self.set_hidden(sel, True))
             menu.addAction("Delete", self.delete_requested.emit)
 
         img_pt = self._screen_to_img(screen_pos)
@@ -2205,71 +2919,102 @@ class ImageViewer(QWidget):
         self.update()
 
     # ------------------------------------------------------------------
-    # Edit dialog
+    # Editing from the properties panel, and hiding
     # ------------------------------------------------------------------
 
-    def _open_edit_dialog(self, idx: int):
+    def world_points(self, idx: int) -> List[Tuple[float, float]]:
+        """Object `idx`'s points in world coordinates."""
+        return [self.img_to_world(QPointF(*p)) for p in self.objects[idx].points]
+
+    def update_object(self, idx: int, fields: dict) -> bool:
+        """Set DiagramObject `fields` on object `idx` as one undoable step;
+        "world_points" sets its points from world coordinates. Fields that
+        already hold the given value are skipped. True if anything changed."""
         obj = self.objects[idx]
-        if obj.kind == "textbox":
-            self._edit_textbox(idx)
-            return
-        world_pts = [self.img_to_world(QPointF(*p)) for p in obj.points]
-        dlg = EditObjectDialog(
-            obj.kind, obj.name, world_pts,
-            color=obj.color, levels=obj.levels, unit=self.scale_info.unit,
-            line_width=obj.line_width, line_style=obj.line_style,
-            parent=self,
-        )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        new_name, new_world_pts, new_color, new_levels, new_lw, new_ls = dlg.values()
+        fields = dict(fields)
+        if "world_points" in fields:
+            fields["points"] = [list(self._world_to_img(wx, wy).toTuple())
+                                for wx, wy in fields.pop("world_points")]
+        changed = {k: v for k, v in fields.items() if getattr(obj, k) != v}
+        if not changed:
+            return False
         self._push_undo()
-        obj.name   = new_name
-        obj.points = [[*(self._world_to_img(wx, wy).toTuple())] for wx, wy in new_world_pts]
-        if obj.is_contour:
-            obj.levels = new_levels
-        else:
-            obj.color = new_color
-            obj.line_width = new_lw
-            obj.line_style = new_ls
-            if obj.kind != "point":
-                self._recalculate_object(obj)
+        for key, value in changed.items():
+            setattr(obj, key, value)
+        if obj.kind != "point" and not obj.is_contour:
+            self._recalculate_object(obj)
+        self.objects_changed.emit()
+        self.update()
+        return True
+
+    def set_hidden(self, indices, hidden: bool) -> None:
+        """Hide or show objects `indices` as one undoable step. A hidden
+        object stays in the list but is not drawn, hit or snapped to."""
+        targets = [i for i in indices if self.objects[i].hidden != hidden]
+        if not targets:
+            return
+        self._push_undo()
+        for i in targets:
+            self.objects[i].hidden = hidden
         self.objects_changed.emit()
         self.update()
 
-    def _edit_textbox(self, idx: int):
-        obj = self.objects[idx]
-        dlg = TextBoxDialog(
-            name=obj.name, text=obj.text, font_family=obj.font_family,
-            font_size=obj.font_size, font_color=obj.font_color,
-            line_color=obj.color, fill_color=obj.fill_color,
-            line_width=obj.line_width, line_style=obj.line_style,
-            bold=obj.bold, italic=obj.italic, underline=obj.underline,
-            h_align=obj.h_align, v_align=obj.v_align, parent=self,
-        )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+    def set_locked(self, indices, locked: bool) -> None:
+        """Lock or unlock objects `indices` as one undoable step. A locked
+        object cannot be moved or resized."""
+        targets = [i for i in indices if self.objects[i].locked != locked]
+        if not targets:
             return
-        v = dlg.values()
         self._push_undo()
-        obj.name = v["name"]
-        obj.text = v["text"]
-        obj.font_family = v["font_family"]
-        obj.font_size = v["font_size"]
-        obj.font_color = v["font_color"]
-        obj.color = v["line_color"]
-        obj.fill_color = v["fill_color"]
-        obj.line_width = v["line_width"]
-        obj.line_style = v["line_style"]
-        obj.bold = v["bold"]
-        obj.italic = v["italic"]
-        obj.underline = v["underline"]
-        obj.h_align = v["h_align"]
-        obj.v_align = v["v_align"]
+        for i in targets:
+            self.objects[i].locked = locked
         self.objects_changed.emit()
         self.update()
 
-    def open_edit_dialog_for(self, idx: int):
-        self._open_edit_dialog(idx)
+    def add_lock_actions(self, menu: QMenu, sel: list) -> None:
+        """Lock and Unlock entries for objects `sel`, as they apply."""
+        if any(not self.objects[i].locked for i in sel):
+            menu.addAction("Lock", lambda: self.set_locked(sel, True))
+        if any(self.objects[i].locked for i in sel):
+            menu.addAction("Unlock", lambda: self.set_locked(sel, False))
+
+    # ------------------------------------------------------------------
+    # Format painter
+    # ------------------------------------------------------------------
+
+    def copy_format(self, idx: int) -> None:
+        """Remember object `idx`'s format for paste_format."""
+        self._format_source = deepcopy(self.objects[idx])
+
+    def paste_format(self, indices) -> None:
+        """Give objects `indices` the copied format, as one undoable step.
+        Contours keep their own: their colours belong to their levels."""
+        src = self._format_source
+        if src is None:
+            return
+        changes = []
+        for i in indices:
+            obj = self.objects[i]
+            if obj.is_contour:
+                continue
+            fmt = {k: v for k, v in src.format_for(obj.kind).items() if getattr(obj, k) != v}
+            if fmt:
+                changes.append((obj, fmt))
+        if not changes:
+            return
+        self._push_undo()
+        for obj, fmt in changes:
+            for key, value in fmt.items():
+                setattr(obj, key, deepcopy(value))
+        self.objects_changed.emit()
+        self.update()
+
+    def add_format_actions(self, menu: QMenu, sel: list) -> None:
+        """Copy format and Paste format entries for objects `sel`."""
+        menu.addAction("Copy format", lambda: self.copy_format(sel[0])).setEnabled(
+            len(sel) == 1 and not self.objects[sel[0]].is_contour)
+        menu.addAction("Paste format", lambda: self.paste_format(sel)).setEnabled(
+            self._format_source is not None)
 
     # ------------------------------------------------------------------
     # Inline text-box editing (double-click)
@@ -2277,7 +3022,7 @@ class ImageViewer(QWidget):
 
     def _begin_inline_text_edit(self, idx: int):
         obj = self.objects[idx]
-        if obj.kind != "textbox" or len(obj.points) < 2:
+        if obj.kind not in ("textbox", "callout") or len(obj.points) < 2:
             return
         self._finish_inline_edit()   # close any prior editor first
 
@@ -2316,7 +3061,7 @@ class ImageViewer(QWidget):
 
     def _apply_inline_text(self, text: str):
         idx = self._inline_obj_idx
-        if 0 <= idx < len(self.objects) and self.objects[idx].kind == "textbox":
+        if 0 <= idx < len(self.objects) and self.objects[idx].kind in ("textbox", "callout"):
             obj = self.objects[idx]
             if text != obj.text:
                 self._push_undo()
@@ -2355,7 +3100,7 @@ class ImageViewer(QWidget):
         if not self._show_objects:
             return -1
         for i in range(len(self.objects) - 1, -1, -1):
-            if self._obj_hit(self.objects[i], screen_pos):
+            if not self.objects[i].hidden and self._obj_hit(self.objects[i], screen_pos):
                 return i
         return -1
 
@@ -2369,10 +3114,36 @@ class ImageViewer(QWidget):
             spt = self._img_to_screen(QPointF(*obj.points[0]))
             return math.hypot(spt.x() - sp.x(), spt.y() - sp.y()) <= _HIT_R
 
-        if obj.kind == "distance" and len(obj.points) == 2:
+        # Within reach of the line itself, however thick it is drawn.
+        tol = _HIT_R + self._screen_width(self._width_img(obj)) / 2
+
+        if obj.kind in ("distance", "arrow") and len(obj.points) == 2:
             s0 = self._img_to_screen(QPointF(*obj.points[0]))
             s1 = self._img_to_screen(QPointF(*obj.points[1]))
-            return _dist_pt_to_seg(sp.x(), sp.y(), s0.x(), s0.y(), s1.x(), s1.y()) <= _HIT_R
+            return _dist_pt_to_seg(sp.x(), sp.y(), s0.x(), s0.y(), s1.x(), s1.y()) <= tol
+
+        if obj.kind in ("rectangle", "image") and len(obj.points) >= 2:
+            rect = self._screen_box(obj)
+            if obj.kind == "image" or obj.fill_color:
+                return rect.adjusted(-tol, -tol, tol, tol).contains(sp)
+            outer = rect.adjusted(-tol, -tol, tol, tol)
+            inner = rect.adjusted(tol, tol, -tol, -tol)
+            return outer.contains(sp) and not inner.contains(sp)
+
+        if obj.kind == "arc" and len(obj.points) >= 2:
+            (ax, ay), (bx, by) = obj.points[:2]
+            pts = [self._img_to_screen(QPointF(x, y)) for x, y in
+                   arc_points((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)),
+                              obj.start_angle, obj.end_angle, 90)]
+            return any(_dist_pt_to_seg(sp.x(), sp.y(), a.x(), a.y(), b.x(), b.y()) <= tol
+                       for a, b in zip(pts, pts[1:]))
+
+        if obj.kind == "callout" and len(obj.points) >= 4:
+            if self._screen_box(obj).adjusted(-_HIT_R, -_HIT_R, _HIT_R, _HIT_R).contains(sp):
+                return True
+            leader = [self._img_to_screen(QPointF(*p)) for p in callout_leader(obj.points)]
+            return any(_dist_pt_to_seg(sp.x(), sp.y(), a.x(), a.y(), b.x(), b.y()) <= tol
+                       for a, b in zip(leader, leader[1:]))
 
         if obj.kind == "angle" and len(obj.points) == 3:
             s = [self._img_to_screen(QPointF(*p)) for p in obj.points]
@@ -2387,7 +3158,7 @@ class ImageViewer(QWidget):
             for j in range(n):
                 sa = self._img_to_screen(QPointF(*obj.points[j]))
                 sb = self._img_to_screen(QPointF(*obj.points[(j + 1) % n]))
-                if _dist_pt_to_seg(sp.x(), sp.y(), sa.x(), sa.y(), sb.x(), sb.y()) <= _HIT_R:
+                if _dist_pt_to_seg(sp.x(), sp.y(), sa.x(), sa.y(), sb.x(), sb.y()) <= tol:
                     return True
 
         if obj.kind in ("polyline", "polyline_contour") and len(obj.points) >= 2:
@@ -2395,7 +3166,7 @@ class ImageViewer(QWidget):
             for j in range(n - 1):
                 sa = self._img_to_screen(QPointF(*obj.points[j]))
                 sb = self._img_to_screen(QPointF(*obj.points[j + 1]))
-                if _dist_pt_to_seg(sp.x(), sp.y(), sa.x(), sa.y(), sb.x(), sb.y()) <= _HIT_R:
+                if _dist_pt_to_seg(sp.x(), sp.y(), sa.x(), sa.y(), sb.x(), sb.y()) <= tol:
                     return True
 
         if obj.kind in ("ellipse", "textbox") and len(obj.points) >= 2:
@@ -2423,7 +3194,7 @@ class ImageViewer(QWidget):
             return -1, -1
         for i in self._selection:
             obj = self.objects[i]
-            if obj.kind in ("point", "point_contour"):
+            if obj.kind in ("point", "point_contour") or obj.hidden or obj.locked:
                 continue
             for vi, (vx, vy) in enumerate(obj.points):
                 sp = self._img_to_screen(QPointF(vx, vy))
@@ -2435,7 +3206,8 @@ class ImageViewer(QWidget):
         """Return (obj_idx, edge_start_idx, img_insert_pt) for first edge hit among selected polygon/polyline objects."""
         for i in self._selection:
             obj = self.objects[i]
-            if obj.kind not in ("polygon", "polyline", "polyline_contour"):
+            if (obj.kind not in ("polygon", "polyline", "polyline_contour") or obj.hidden
+                    or obj.locked):
                 continue
             n = len(obj.points)
             segs = range(n) if obj.kind == "polygon" else range(n - 1)
@@ -2639,19 +3411,46 @@ class ImageViewer(QWidget):
         prefix = {
             "point": "P", "distance": "L", "angle": "A",
             "polygon": "Poly", "polyline": "PL", "ellipse": "E", "textbox": "Text",
-            "polyline_contour": "PLC", "point_contour": "PtC",
+            "polyline_contour": "PLC", "point_contour": "PtC", "arrow": "Arrow",
+            "rectangle": "Rect", "arc": "Arc", "callout": "Callout", "image": "Image",
         }.get(kind, kind.capitalize())
         count = sum(1 for o in self.objects if o.kind == kind) + 1
         return f"{prefix}{count}"
 
-    def _ask_name_and_color(self, kind: str) -> Optional[Tuple[str, str, float, str]]:
+    def _ask_name_and_color(self, kind: str) -> Optional[Tuple[str, str, float, str, dict]]:
+        """(name, colour, line width, line style, markup options) for a new
+        object, or None if cancelled."""
         default_color = _KIND_COLOR.get(kind, _LABEL_COLOR).name()
         dlg = NameDialog(kind, self._default_object_name(kind), default_color, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             self._temp.clear()
             self.update()
             return None
-        return dlg.label(), dlg.color(), dlg.line_width(), dlg.line_style()
+        return dlg.label(), dlg.color(), dlg.line_width(), dlg.line_style(), dlg.options()
+
+    @staticmethod
+    def _apply_options(obj: DiagramObject, options: dict):
+        """Set the markup options a dialog returned (DiagramObject fields)."""
+        for key, value in options.items():
+            setattr(obj, key, value)
+
+    def _finish_shape(self, kind: str, points: list, **fields):
+        """Ask for the new object's label and style, then add it."""
+        result = self._ask_name_and_color(kind)
+        if result is None:
+            return
+        name, color, lw, ls, options = result
+        obj = DiagramObject(
+            kind=kind, name=name, color=color, line_width=lw, line_style=ls,
+            points=points, unit=self.scale_info.unit, **fields,
+        )
+        self._apply_options(obj, options)
+        self._recalculate_object(obj)
+        self._push_undo()
+        self.objects.append(obj)
+        self.objects_changed.emit()
+        self._temp.clear()
+        self.update()
 
     def _ask_contour_levels(self, kind: str):
         """Open the levels dialog for a freshly-placed contour. Returns
@@ -2668,87 +3467,41 @@ class ImageViewer(QWidget):
         name, levels = dlg.values()
         return name, levels
 
+    def _temp_points(self) -> list:
+        return [[p.x, p.y] for p in self._temp]
+
     def _finish_distance(self):
-        result = self._ask_name_and_color("distance")
-        if result is None:
-            return
-        name, color, lw, ls = result
-        p0, p1 = self._temp[0], self._temp[1]
-        obj = DiagramObject(
-            kind="distance", name=name, color=color, line_width=lw, line_style=ls,
-            points=[[p0.x, p0.y], [p1.x, p1.y]],
-            unit=self.scale_info.unit,
-        )
-        self._recalculate_object(obj)
-        self._push_undo()
-        self.objects.append(obj)
-        self.objects_changed.emit()
-        self._temp.clear()
-        self.update()
+        self._finish_shape("distance", self._temp_points())
 
     def _finish_angle(self):
-        result = self._ask_name_and_color("angle")
-        if result is None:
-            return
-        name, color, lw, ls = result
-        obj = DiagramObject(
-            kind="angle", name=name, color=color, line_width=lw, line_style=ls,
-            points=[[p.x, p.y] for p in self._temp],
-            unit="°",
-        )
-        self._recalculate_object(obj)
-        self._push_undo()
-        self.objects.append(obj)
-        self.objects_changed.emit()
-        self._temp.clear()
-        self.update()
+        self._finish_shape("angle", self._temp_points())
 
     def _finish_polygon(self):
-        result = self._ask_name_and_color("polygon")
-        if result is None:
-            return
-        name, color, lw, ls = result
-        obj = DiagramObject(
-            kind="polygon", name=name, color=color, line_width=lw, line_style=ls,
-            points=[[p.x, p.y] for p in self._temp],
-            unit=self.scale_info.unit,
-        )
-        self._recalculate_object(obj)
-        self._push_undo()
-        self.objects.append(obj)
-        self.objects_changed.emit()
-        self._temp.clear()
-        self.update()
+        self._finish_shape("polygon", self._temp_points())
 
     def _finish_polyline(self):
-        result = self._ask_name_and_color("polyline")
-        if result is None:
-            return
-        name, color, lw, ls = result
-        obj = DiagramObject(
-            kind="polyline", name=name, color=color, line_width=lw, line_style=ls,
-            points=[[p.x, p.y] for p in self._temp],
-            unit=self.scale_info.unit,
-        )
-        self._recalculate_object(obj)
-        self._push_undo()
-        self.objects.append(obj)
-        self.objects_changed.emit()
-        self._temp.clear()
-        self.update()
+        self._finish_shape("polyline", self._temp_points())
 
     def _finish_ellipse(self):
-        result = self._ask_name_and_color("ellipse")
-        if result is None:
+        self._finish_shape("ellipse", self._temp_points())
+
+    def _finish_arrow(self):
+        self._finish_shape("arrow", self._temp_points(), line_ends=["None", "ClosedArrow"])
+
+    def _finish_rectangle(self):
+        self._finish_shape("rectangle", self._temp_points())
+
+    def _finish_arc(self):
+        arc = _arc_through(*self._temp_points())
+        if arc is None:
+            self.window().set_status("No arc passes through three points in a line")
+            self._temp.clear()
+            self.update()
             return
-        name, color, lw, ls = result
-        p0, p1 = self._temp[0], self._temp[1]
-        obj = DiagramObject(
-            kind="ellipse", name=name, color=color, line_width=lw, line_style=ls,
-            points=[[p0.x, p0.y], [p1.x, p1.y]],
-            unit=self.scale_info.unit,
-        )
-        self._recalculate_object(obj)
+        box, start, end = arc
+        self._finish_shape("arc", box, start_angle=start, end_angle=end)
+
+    def _add_object(self, obj: DiagramObject):
         self._push_undo()
         self.objects.append(obj)
         self.objects_changed.emit()
@@ -2762,21 +3515,74 @@ class ImageViewer(QWidget):
             self._temp.clear()
             self.update()
             return
+        self._add_object(DiagramObject(kind="textbox", points=[[p0.x, p0.y], [p1.x, p1.y]],
+                                       **textbox_fields(dlg.values())))
+
+    def _callout_knee(self, tip, corner, other, landing: float) -> tuple:
+        """(tip, knee, end) for a callout whose box spans `corner`-`other`:
+        the leader leaves the side nearest the tip, straight out for
+        `landing` (in the units of the points given, here or in image px),
+        then turns to the tip."""
+        pts = [[corner.x(), corner.y()], [other.x(), other.y()],
+               [tip.x(), tip.y()], [tip.x(), tip.y()]]
+        _, _, end = callout_leader(pts)
+        x0, x1 = sorted((corner.x(), other.x()))
+        y0, y1 = sorted((corner.y(), other.y()))
+        normal = {x0: (-1, 0), x1: (1, 0)}.get(end[0]) if end[0] in (x0, x1) else None
+        if normal is None or end[1] in (y0, y1) and abs(tip.y() - end[1]) > abs(tip.x() - end[0]):
+            normal = (0, -1) if end[1] == y0 else (0, 1)
+        reach = math.hypot(tip.x() - end[0], tip.y() - end[1])
+        step = min(landing, reach / 2)
+        knee = [end[0] + normal[0] * step, end[1] + normal[1] * step]
+        return [tip.x(), tip.y()], knee, end
+
+    def _finish_callout(self):
+        tip, c0, c1 = (QPointF(p.x, p.y) for p in self._temp)
+        _, knee, _ = self._callout_knee(tip, c0, c1, _CALLOUT_LANDING_PT * self._pdf_dpi / 72.0)
+        dlg = TextBoxDialog(name=self._default_object_name("callout"),
+                            line_color=T.MARK_MARKUP, font_color=T.MARK_MARKUP,
+                            callout_end="OpenArrow", parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            self._temp.clear()
+            self.update()
+            return
         v = dlg.values()
-        obj = DiagramObject(
-            kind="textbox", name=v["name"],
-            points=[[p0.x, p0.y], [p1.x, p1.y]],
-            color=v["line_color"], line_width=v["line_width"], line_style=v["line_style"],
-            text=v["text"], font_family=v["font_family"], font_size=v["font_size"],
-            font_color=v["font_color"], fill_color=v["fill_color"],
-            bold=v["bold"], italic=v["italic"], underline=v["underline"],
-            h_align=v["h_align"], v_align=v["v_align"],
-        )
-        self._push_undo()
-        self.objects.append(obj)
-        self.objects_changed.emit()
-        self._temp.clear()
-        self.update()
+        self._add_object(DiagramObject(
+            kind="callout",
+            points=[[c0.x(), c0.y()], [c1.x(), c1.y()], [tip.x(), tip.y()], knee],
+            **textbox_fields(v)))
+
+    def _finish_image(self):
+        p0, p1 = self._temp[0], self._temp[1]
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose an image", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)")
+        if not path:
+            self._temp.clear()
+            self.update()
+            return
+        data = Path(path).read_bytes()
+        img = QImage.fromData(data)
+        if img.isNull() or img.height() == 0:
+            QMessageBox.warning(self, "Add image", f"Could not read an image from:\n{path}")
+            self._temp.clear()
+            self.update()
+            return
+        # Keep the picture's proportions, inside the box drawn from the first click.
+        dx, dy = p1.x - p0.x, p1.y - p0.y
+        aspect = img.width() / img.height()
+        w, h = abs(dx), abs(dy)
+        if h == 0 or (w and w / h < aspect):
+            h = w / aspect
+        else:
+            w = h * aspect
+        if w == 0 or h == 0:
+            w, h = img.width(), img.height()
+        corner = [p0.x + math.copysign(w, dx or 1), p0.y + math.copysign(h, dy or 1)]
+        self._add_object(DiagramObject(
+            kind="image", name=self._default_object_name("image"),
+            points=[[p0.x, p0.y], corner],
+            image=base64.b64encode(data).decode("ascii")))
 
     def _finish_polyline_contour(self):
         pts = [[p.x, p.y] for p in self._temp]
@@ -2859,7 +3665,7 @@ class ImageViewer(QWidget):
         self._restore(self._redo_stack.pop())
 
     # ------------------------------------------------------------------
-    # Session
+    # Saving
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -2880,13 +3686,36 @@ class ImageViewer(QWidget):
         return False
 
     @classmethod
-    def _tab_has_session_state(cls, tab: DocumentTab) -> bool:
-        return any(cls._page_state_has_data(ps) for ps in tab.pages.values())
+    def _pages_dict(cls, tab: DocumentTab) -> dict:
+        """Every page of `tab` that holds state, for telling whether it has
+        changed since it was opened or saved."""
+        return {
+            str(idx): cls._page_state_to_dict(ps)
+            for idx, ps in sorted(tab.pages.items())
+            if cls._page_state_has_data(ps)
+        }
 
-    def tab_has_session_state(self, idx: int) -> bool:
+    @classmethod
+    def _tab_modified(cls, tab: DocumentTab) -> bool:
+        """True if the tab holds changes not yet saved into its PDF."""
+        return tab.structure_changed or cls._pages_dict(tab) != tab.baseline
+
+    def tab_is_modified(self, idx: int) -> bool:
         if 0 <= idx < len(self._tabs):
-            return self._tab_has_session_state(self._tabs[idx])
+            return self._tab_modified(self._tabs[idx])
         return False
+
+    def mark_current_tab_saved(self, path: str):
+        """Record that the active document was just saved to the PDF `path`:
+        it saves there from now on, and has no unsaved changes."""
+        tab = self._active
+        if tab is None:
+            return
+        tab.file_path = path
+        tab.suggested_path = ""
+        tab.baseline = self._pages_dict(tab)
+        tab.structure_changed = False
+        self.refresh_tab_label(self._active_idx)
 
     @staticmethod
     def _page_state_to_dict(ps: PageState) -> dict:
@@ -2897,26 +3726,6 @@ class ImageViewer(QWidget):
             "objects":        [o.to_dict() for o in ps.objects],
             "legend_title":   ps.legend_title,
             "legend_visible": ps.legend_visible,
-        }
-
-    def session_data(self) -> dict:
-        """Serialize the active document: one entry per page that holds state,
-        plus the current page and view so a reload restores exactly what was
-        on screen."""
-        tab = self._active
-        if tab is None:
-            return {"version": 2, "pages": {}}
-        pages = {
-            str(idx): self._page_state_to_dict(ps)
-            for idx, ps in sorted(tab.pages.items())
-            if self._page_state_has_data(ps)
-        }
-        return {
-            "version":      2,
-            "current_page": tab.pdf_page_index,
-            "zoom":         tab.zoom,
-            "pan":          [tab.pan.x(), tab.pan.y()],
-            "pages":        pages,
         }
 
     def export_pages(self) -> List[PageMarkup]:
@@ -2938,6 +3747,26 @@ class ImageViewer(QWidget):
         and the resolution an image is laid onto a PDF page at."""
         return self._pdf_dpi
 
+    def current_document(self):
+        """The active document's PDF (fitz.Document), or None."""
+        return self._pdf_doc if self._active is not None else None
+
+    def show_search_hit(self, page: int, rect: tuple) -> None:
+        """Mark the text found at `rect` (image px) on `page`, and bring it
+        to the middle of the view at the current zoom."""
+        if self._active is None:
+            return
+        self.go_to_page(page)
+        x0, y0, x1, y1 = rect
+        self._search_hit = (self._active, page, rect)
+        self._pan = QPointF((x0 + x1) / 2, (y0 + y1) / 2)
+        self.update()
+
+    def clear_search_hit(self) -> None:
+        if self._search_hit is not None:
+            self._search_hit = None
+            self.update()
+
     def export_style(self) -> ExportStyle:
         """The theme colours and label font the canvas draws with."""
         return ExportStyle(
@@ -2951,114 +3780,3 @@ class ImageViewer(QWidget):
             legend_bg=T.CANVAS,
             legend_border=T.ink_hex(T.SURFACE_BORDER_STRONG),
         )
-
-    def _recompute_missing_measures_for(self, ps: PageState):
-        """Backfill derived measurements for a page's objects that lack them
-        (e.g. loaded from an older session that only stored a single `value`)."""
-        for obj in ps.objects:
-            if obj.kind in ("point", "textbox") or obj.is_contour:
-                continue
-            if not obj.measures:
-                self._recalculate_object(obj, ps.scale_info)
-
-    def _recompute_missing_measures(self):
-        if self._page is not None:
-            self._recompute_missing_measures_for(self._page)
-
-    def load_session(self, data: dict, progress=None):
-        """Load a session into the active tab. Supports the multi-page v2 format
-        as well as the legacy single-page formats. Optional
-        `progress(current, total)` callback reports object-load progress."""
-        if self._active is None:
-            return
-        if "pages" in data:
-            self._load_multi_page_session(self._active, data, progress)
-        else:
-            self._load_legacy_session(data, progress)
-        self._temp.clear()
-        self._selection.clear()
-        self.update()
-
-    def _load_multi_page_session(self, tab: DocumentTab, data: dict, progress=None):
-        raw_pages = data.get("pages", {}) or {}
-        total = sum(len(pd.get("objects", [])) for pd in raw_pages.values())
-        done = 0
-        tab.pages.clear()
-        for key, pd in raw_pages.items():
-            try:
-                idx = int(key)
-            except (TypeError, ValueError):
-                continue
-            ps = PageState()
-            ps.scale_info     = ScaleInfo.from_dict(pd["scale_info"])
-            ps.origin         = Point.from_dict(pd["origin"])
-            ow                = pd.get("origin_world", [0.0, 0.0])
-            ps.origin_world   = (float(ow[0]), float(ow[1]))
-            ps.legend_title   = pd.get("legend_title", "Legend")
-            ps.legend_visible = bool(pd.get("legend_visible", True))
-            for o in pd.get("objects", []):
-                ps.objects.append(DiagramObject.from_dict(o))
-                done += 1
-                if progress is not None and (done % 25 == 0 or done == total):
-                    progress(done, total)
-            self._recompute_missing_measures_for(ps)
-            tab.pages[idx] = ps
-        if progress is not None and total == 0:
-            progress(0, 0)
-
-        # Restore the viewed page (clamped to the document) and the saved view.
-        cur = int(data.get("current_page", 0) or 0)
-        if tab.pdf_doc is not None:
-            cur = max(0, min(cur, len(tab.pdf_doc) - 1))
-        else:
-            cur = 0
-        tab.pdf_page_index = cur
-        self._render_pdf_page()   # no-op for images; re-renders the PDF page
-        try:
-            tab.zoom = max(0.05, min(20.0, float(data["zoom"])))
-        except (KeyError, TypeError, ValueError):
-            pass
-        pan = data.get("pan")
-        if isinstance(pan, (list, tuple)) and len(pan) == 2:
-            try:
-                tab.pan = QPointF(float(pan[0]), float(pan[1]))
-            except (TypeError, ValueError):
-                pass
-        self.refresh_tab_label(self._active_idx)
-        self.zoom_changed.emit(tab.zoom)
-
-    def _load_legacy_session(self, data: dict, progress=None):
-        """Load an older single-page session into the active page."""
-        self.scale_info    = ScaleInfo.from_dict(data["scale_info"])
-        self.origin        = Point.from_dict(data["origin"])
-        ow                 = data.get("origin_world", [0.0, 0.0])
-        self._origin_world = (float(ow[0]), float(ow[1]))
-        self.legend_title  = data.get("legend_title", "Legend")
-
-        if "objects" in data:
-            raw = data["objects"]
-            total = len(raw)
-            self.objects = []
-            for i, o in enumerate(raw):
-                self.objects.append(DiagramObject.from_dict(o))
-                if progress is not None and (i % 25 == 0 or i == total - 1):
-                    progress(i + 1, total)
-        else:
-            raw_pts = data.get("points", [])
-            raw_ms  = data.get("measurements", [])
-            total = len(raw_pts) + len(raw_ms)
-            self.objects = []
-            for i, p in enumerate(raw_pts):
-                self.objects.append(DiagramObject(
-                    kind="point", name=p.get("label", ""),
-                    points=[[p["x"], p["y"]]],
-                ))
-                if progress is not None and (i % 25 == 0 or i == total - 1):
-                    progress(i + 1, total)
-            for j, m in enumerate(raw_ms):
-                self.objects.append(DiagramObject.from_dict(m))
-                idx = len(raw_pts) + j
-                if progress is not None and (idx % 25 == 0 or idx == total - 1):
-                    progress(idx + 1, total)
-
-        self._recompute_missing_measures()
