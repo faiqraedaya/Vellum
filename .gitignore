@@ -33,3 +33,23 @@ Thumbs.db
 # --- Logs and local data --------------------------------------------------
 *.log
 *.sqlite3
+
+# --- Client drawings, study outputs and data exports ------------------------
+# Never commit these: test files opened in Vellum are usually client data.
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.tif
+*.tiff
+*.svg
+*.csv
+*.xls
+*.xlsx
+*.xlsm
+*.doc
+*.docx
+# The app's own icon, which make_icon.py and the build read.
+!src/vellum/gui/vellum.svg
