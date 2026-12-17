@@ -22,7 +22,8 @@ Round trip: each annotation's /NM is its object's uid and its full
 definition is stored as JSON under the private key /Vellum, with a
 signature of its standard keys so pdf_import can tell whether another
 editor has changed it since; the page's scale and origin are stored the
-same way on the page. Derived markups (merged contour rings, the legend) are
+same way on the page. Derived markups (merged contour rings, summed risk
+contour lines, the legend) are
 tagged so the importer rebuilds them from their source objects instead of
 reading them back. Markups the source PDF already had that Vellum imported
 are removed first, so they are not written twice.
@@ -42,9 +43,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import fitz
 
-from . import calibration, contours
+from . import calibration, contours, legend, risk
 from .fonts import FontResolver
-from .models import MARKUP_NAMES, DiagramObject, Point, ScaleInfo, callout_leader, is_svg
+from .models import MARKUP_NAMES, POINT_CONTOUR_KINDS, DiagramObject, Point, ScaleInfo, callout_leader, is_svg
 from .pdf_import import FORMAT_VERSION, PRIVATE_KEY, PageCoords, signature, strip_markups
 
 VIEWPORT_NAME = "Vellum"
@@ -67,6 +68,8 @@ _SUBJECTS = {
     "textbox":  "Text Box",
     "polyline_contour": "Contour Source",
     "point_contour":    "Contour Source",
+    "polyline_risk_contour": "Risk Contour Source",
+    "point_risk_contour":    "Risk Contour Source",
 }
 
 _DEFAULT_LINE_WIDTH = 2.0   # px, as the viewer
@@ -96,13 +99,20 @@ class PageMarkup:
     scale: ScaleInfo
     origin: Point
     origin_world: Tuple[float, float] = (0.0, 0.0)
-    legend_title: str = "Legend"
+    # The page's two legends (core.legend); legend_visible shows or hides
+    # both at once.
+    legends: Dict[str, legend.LegendSettings] = field(default_factory=legend.default_legends)
     legend_visible: bool = True
     # Anticlockwise angle from the page's x axis to the world x axis
     # (calibration.img_to_world).
     rotation_deg: float = 0.0
     # A calibration check: {"image": [x, y], "world": [X, Y]}, or empty.
     check_point: dict = field(default_factory=dict)
+    # How the page's summed risk contour lines are drawn: stroke width (image
+    # px) and decade colours (risk.decade_color); the document's, written on
+    # each page. No colours: ExportStyle.risk_ramp.
+    risk_line_width: float = contours.DEFAULT_CONTOUR_WIDTH
+    risk_ramp: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -117,6 +127,9 @@ class ExportStyle:
     legend_ink: str = "#1F2937"
     legend_bg: str = "#FFFFFF"
     legend_border: str = "#D6D3D1"
+    # Risk contour colours by decade (risk.decade_color); empty uses
+    # contour_color for every decade.
+    risk_ramp: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -452,8 +465,10 @@ class _PageWriter:
             "origin_world": list(self.m.origin_world),
             "rotation_deg": self.m.rotation_deg,
             "check_point": self.m.check_point,
-            "legend_title": self.m.legend_title,
+            "legends": legend.legends_to_dict(self.m.legends),
             "legend_visible": self.m.legend_visible,
+            "risk_line_width": self.m.risk_line_width,
+            "risk_ramp": list(self.m.risk_ramp),
         }
         doc.xref_set_key(page.xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(data)))
         if not self.calibrated:
@@ -602,15 +617,6 @@ class _PageWriter:
 
     # -- labels --------------------------------------------------------------
 
-    def _label_lines(self, obj: DiagramObject, fallback: str) -> List[str]:
-        """The viewer's on-canvas label: 'Name: value', or the name followed by
-        one measurement per line."""
-        name = obj.name or fallback
-        ms = obj.measurements()
-        if len(ms) <= 1:
-            return [f"{name}: {ms[0][1]}" if ms else name]
-        return [name] + [f"{lbl}: {val}" for lbl, val in ms]
-
     def _text_block_rect(self, x: float, y: float, lines: List[str]) -> fitz.Rect:
         st = self.exp.style
         asc, desc = self.exp.fonts.line_metrics(st.label_px, st.label_family)
@@ -654,6 +660,8 @@ class _PageWriter:
             "image": self._image,
             "polyline_contour": self._contour_source,
             "point_contour": self._contour_source,
+            "polyline_risk_contour": self._contour_source,
+            "point_risk_contour": self._contour_source,
         }.get(obj.kind)
         if writer is not None:
             writer(idx, obj)
@@ -675,7 +683,7 @@ class _PageWriter:
         self._set_fill(annot, obj)
         self._border(annot, obj, w)
         annot.update()
-        lines = self._label_lines(obj, fallback) if measured else []
+        lines = obj.label_lines(fallback)
         self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj),
                      measured=measured, intent=intent)
         if measured and intent == "LineDimension" and self.calibrated:
@@ -740,7 +748,7 @@ class _PageWriter:
         annot.update()
         self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj),
                      measured=measured)
-        lines = self._label_lines(obj, "Ellipse") if measured else []
+        lines = obj.label_lines("Ellipse")
         ax, ay = (box.x0 + box.x1) / 2 + 5, box.y0 - 5
         guide = self.exp.style.guide_color
         vrect = box + (-w, -w, w, w)
@@ -827,9 +835,16 @@ class _PageWriter:
             return
         box = fitz.Rect(fitz.Point(*obj.points[0]), fitz.Point(*obj.points[1])).normalize()
         data = base64.b64decode(obj.image)
-        annot = self.page.add_rect_annot(self.unrot_rect(box))
-        annot.set_colors(stroke=_rgb(self._color(obj)))
-        annot.set_border(width=0)
+        color = self._color(obj)
+        w = self._width(obj) if obj.border else 0.0
+        # The border is centred on the picture's edge, as a rectangle's is.
+        inner = box + (-w / 2, -w / 2, w / 2, w / 2)
+        annot = self.page.add_rect_annot(self.unrot_rect(inner))
+        annot.set_colors(stroke=_rgb(color))
+        if obj.border:
+            self._border(annot, obj, w)
+        else:
+            annot.set_border(width=0)
         annot.update()
         self.doc.xref_set_key(annot.xref, "IT", "/SquareImage")
         self._common(annot, obj, self._subject(obj), self._contents(obj), self._private(obj))
@@ -847,7 +862,9 @@ class _PageWriter:
 
         def draw(c: _Canvas):
             c.image(box, data, obj.opacity)
-        self._appearance(annot, box, draw, inner=box, post=link_image)
+            if obj.border:
+                c.rect(box, color, w, obj.line_style, opacity=obj.opacity)
+        self._appearance(annot, inner, draw, inner=inner, post=link_image)
 
     def _point(self, idx, obj):
         if not obj.points:
@@ -882,7 +899,8 @@ class _PageWriter:
             return
         guide = self.exp.style.guide_color
         x0, y0 = obj.points[0]
-        if obj.kind == "point_contour":
+        point = obj.kind in POINT_CONTOUR_KINDS
+        if point:
             r = _CONTOUR_POINT_R
             shape_box = fitz.Rect(x0 - r, y0 - r, x0 + r, y0 + r)
             annot = self.page.add_circle_annot(self.unrot_rect(shape_box))
@@ -898,18 +916,26 @@ class _PageWriter:
             shape_box = self._bounds(obj.points) + (-1, -1, 1, 1)
             inner = None
         annot.update()
-        levels = ", ".join(str(l.get("reference", "")) for l in obj.levels)
+        if obj.is_risk_contour and obj.spread:
+            levels = ", ".join(f"{float(l.get('risk', 0)):.2E}/yr over the line, reach "
+                               f"{float(l.get('distance', 0)):g} {obj.unit}" for l in obj.levels)
+        elif obj.is_risk_contour:
+            levels = ", ".join(f"{float(l.get('risk', 0)):.2E}/yr at {float(l.get('distance', 0)):g} {obj.unit}"
+                               for l in obj.levels)
+        else:
+            levels = ", ".join(str(l.get("reference", "")) for l in obj.levels)
         self._common(annot, obj, obj.name or _SUBJECTS[obj.kind], levels, self._private(obj))
         vrect = fitz.Rect(shape_box)
-        if obj.name:
+        labelled = bool(obj.name) and obj.show_label
+        if labelled:
             vrect |= self._text_block_rect(x0 + 7, y0 - 6, [obj.name])
 
         def draw(c: _Canvas):
-            if obj.kind == "point_contour":
+            if point:
                 c.disk(x0, y0, _CONTOUR_POINT_R, guide)
             else:
                 c.polyline(obj.points, guide, 1, "dashed")
-            if obj.name:
+            if labelled:
                 self._draw_text_block(c, x0 + 7, y0 - 6, [obj.name], guide)
         self._appearance(annot, vrect, draw, inner=inner)
 
@@ -1080,15 +1106,20 @@ class _PageWriter:
     # -- derived markups --------------------------------------------------------
 
     def contour_groups(self) -> list:
-        """The merged contour levels, as contours.build_contour_groups gives
-        them but with "top" the index in the page's objects. Hidden contours
-        take no part, as on the canvas."""
+        """The merged contour levels, then the summed risk contour lines and
+        their notes, as contours.build_contour_groups and
+        risk.build_risk_groups give them but with "top" the index in the
+        page's objects. Hidden contours take no part, as on the canvas."""
         idx = [i for i, o in enumerate(self.m.objects) if o.is_contour and not o.hidden]
         if not idx:
             return []
+        objs = [self.m.objects[i] for i in idx]
+        st = self.exp.style
         groups = contours.build_contour_groups(
-            [self.m.objects[i] for i in idx], self.m.scale.scale_factor,
-            default_color=self.exp.style.contour_color)
+            objs, self.m.scale.scale_factor, default_color=st.contour_color)
+        groups += risk.build_risk_groups(
+            objs, self.m.scale.scale_factor,
+            self.m.risk_ramp or st.risk_ramp or (st.contour_color,), self.m.risk_line_width)
         for g in groups:
             g["top"] = idx[g["top"]]
         return groups
@@ -1119,40 +1150,73 @@ class _PageWriter:
         self._appearance(annot, vrect, draw)
 
     def write_legend(self, groups):
-        if not groups or not self.m.legend_visible:
+        """The page's two legends (core.legend), as the canvas draws them:
+        the standard legend, and the risk contour legend apart from it, each
+        where the user put it in the window, or stacked down the top right
+        corner."""
+        if not self.m.legend_visible:
             return
         st, fonts = self.exp.style, self.exp.fonts
-        fam, px = st.label_family, st.label_px
+        all_entries = legend.entries(groups, self.m.objects, st.kind_colors)
+        boxes = []
+        for key in legend.LEGEND_KEYS:
+            settings = self.m.legends[key]
+            shown = legend.arrange(all_entries[key], settings)
+            if not settings.visible or not shown:
+                continue
+            px = settings.font_px or st.label_px
+            asc, desc = fonts.line_metrics(px, st.label_family)
+            title = settings.title
+            w, h = legend.box_size(
+                fonts.text_width(title, px, st.label_family, bold=True),
+                [fonts.text_width(e["label"], px, st.label_family) for e in shown], asc + desc,
+                px / st.label_px)
+            boxes.append((key, w, h, settings.pos, title, shown, px))
+        # Placed against the visual page, image px.
+        corners = legend.place(self.page.rect.width / self.k, self.page.rect.height / self.k,
+                               [(key, w, h, pos) for key, w, h, pos, *_ in boxes])
+        for key, w, h, _, title, shown, px in boxes:
+            x, y = corners[key]
+            name, subject = (("VellumLegend", "Legend") if key == legend.STANDARD
+                             else ("VellumRiskLegend", "Risk Legend"))
+            self._legend_box(fitz.Rect(x, y, x + w, y + h), title, shown, px, name, subject)
+
+    def _legend_box(self, rect: fitz.Rect, title: str, shown: list, px: float,
+                    name: str, subject: str) -> None:
+        """One legend: a box at `rect` with `title` and the entries `shown`,
+        its text `px` high and the rest of it scaled to match."""
+        st, fonts = self.exp.style, self.exp.fonts
+        fam = st.label_family
         asc, desc = fonts.line_metrics(px, fam)
         tasc, _ = fonts.line_metrics(px, fam, bold=True)
         fh = asc + desc
-        line_h = fh + 4
-        swatch_w, gap, pad, margin = 26, 6, 8, 12
-        title = self.m.legend_title or "Legend"
-        max_text = fonts.text_width(title, px, fam, bold=True)
-        for g in groups:
-            max_text = max(max_text, swatch_w + gap + fonts.text_width(g["reference"], px, fam))
-        box_w = pad * 2 + max_text
-        box_h = pad * 2 + line_h * (len(groups) + 1)
-        page_w = self.page.rect.width / self.k     # visual page size, image px
-        x, y = page_w - box_w - margin, margin
-        rect = fitz.Rect(x, y, x + box_w, y + box_h)
+        k = px / st.label_px
+        pad, swatch_w = legend.PAD * k, legend.SWATCH_W * k
+        line_h = fh + legend.ROW_EXTRA * k
 
         annot = self.page.add_stamp_annot(self.unrot_rect(rect), stamp=0)
-        self.doc.xref_set_key(annot.xref, "Name", "/VellumLegend")
-        self._common(annot, None, "Legend", title + "\n" + "\n".join(g["reference"] for g in groups),
+        self.doc.xref_set_key(annot.xref, "Name", f"/{name}")
+        self._common(annot, None, subject, "\n".join([title] + [e["label"] for e in shown]),
                      {"version": FORMAT_VERSION, "derived": "legend"})
 
         def draw(c: _Canvas):
             c.rect(rect, st.legend_border, 1, fill=st.legend_bg)
-            cx = x + pad
+            cx, y = rect.x0 + pad, rect.y0
             c.text(cx, y + pad + tasc, title, st.legend_ink, px, fam, bold=True)
-            for i, g in enumerate(groups, start=1):
+            for i, e in enumerate(shown, start=1):
                 top = y + pad + line_h * i
-                sw = max(1.0, min(float(g.get("width", 3) or 3), fh))
+                sw = max(k, min(e["width"] * k, fh))
                 sy = top + fh / 2
-                c.polyline([(cx, sy), (cx + swatch_w, sy)], g["color"], sw)
-                c.text(cx + swatch_w + gap, top + asc, g["reference"], st.legend_ink, px, fam)
+                if e["swatch"] == "line":
+                    c.polyline([(cx, sy), (cx + swatch_w, sy)], e["color"], sw, e["style"])
+                elif e["swatch"] == "area":
+                    box = fitz.Rect(cx, top + fh * 0.15, cx + swatch_w, top + fh * 0.85)
+                    c.rect(box, e["color"], sw, e["style"], fill=e["fill"] or None,
+                           fill_opacity=e["fill_opacity"])
+                elif e["swatch"] == "marker":
+                    c.disk(cx + swatch_w / 2, sy, fh * 0.3, e["color"])
+                c.text(cx + swatch_w + legend.GAP * k, top + asc, e["label"],
+                       st.legend_ink, px, fam)
         self._appearance(annot, rect + (-1, -1, 1, 1), draw, inner=rect)
 
 

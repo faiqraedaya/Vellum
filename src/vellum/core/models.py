@@ -103,6 +103,12 @@ MARKUP_NAMES = {
     "arc": "Arc", "callout": "Call-out", "image": "Image", "textbox": "Text Box",
 }
 
+# Contour kinds: a point or a polyline with levels around it, merged by
+# reference or (risk contours) summed by risk.
+POINT_CONTOUR_KINDS = ("point_contour", "point_risk_contour")
+POLYLINE_CONTOUR_KINDS = ("polyline_contour", "polyline_risk_contour")
+CONTOUR_KINDS = POINT_CONTOUR_KINDS + POLYLINE_CONTOUR_KINDS
+
 # What the format painter copies: how an object looks, not where it is or
 # what it says.
 FORMAT_FIELDS = (
@@ -116,8 +122,10 @@ FORMAT_FIELDS = (
 class DiagramObject:
     """A persistent diagram annotation: a measurement (point, distance, angle,
     polygon, polyline, ellipse), a plain markup (the measurable kinds with
-    `measured` off, arrow, rectangle, arc, callout, image), a text box, or a
-    risk contour (polyline_contour / point_contour).
+    `measured` off, arrow, rectangle, arc, callout, image), a text box, a
+    contour merged by reference (polyline_contour / point_contour), or a
+    risk contour summed by risk (polyline_risk_contour / point_risk_contour,
+    see core.risk).
 
     Points per kind, in image pixels: one for points; two end points for
     distance and arrow; two opposite corners of the box for ellipse,
@@ -126,13 +134,15 @@ class DiagramObject:
     """
     kind: str        # "point" | "distance" | "angle" | "polygon" | "polyline" |
                      # "ellipse" | "textbox" | "polyline_contour" | "point_contour" |
+                     # "polyline_risk_contour" | "point_risk_contour" |
                      # "arrow" | "rectangle" | "arc" | "callout" | "image"
     name: str = ""
     points: list = field(default_factory=list)   # [[x, y], ...] image coords
     unit: str = "px"
     value: float = 0.0   # pre-computed measurement value; unused for points
     timestamp: str = field(default_factory=now_stamp)
-    # Contour levels: [{"reference": str, "distance": float, "color": "#rrggbb"}]
+    # Contour levels: [{"reference": str, "distance": float, "color": "#rrggbb"}];
+    # a risk contour's: [{"distance": float, "risk": float (/yr)}]
     levels: list = field(default_factory=list)
     # Per-object line color override for non-contour objects ("" = kind default)
     color: str = ""
@@ -157,9 +167,12 @@ class DiagramObject:
     # Stable identity, written as the PDF annotation's /NM so an exported
     # markup can be matched back to its object after editing elsewhere.
     uid: str = field(default_factory=lambda: uuid.uuid4().hex)
-    # Measurable kinds only: False makes it a plain markup (no label, no
-    # PDF measurement dictionary).
+    # Measurable kinds only: False makes it a plain markup (no measurement,
+    # no PDF measurement dictionary).
     measured: bool = True
+    # Measurable kinds and contours: draw the name on the canvas and in the
+    # exported PDF. The measurement, if any, is drawn either way.
+    show_label: bool = True
     # Opacity of the whole markup (PDF /CA) and of its fill (Bluebeam's
     # /FillOpacity), 0..1.
     opacity: float = 1.0
@@ -172,7 +185,7 @@ class DiagramObject:
     # start to end.
     start_angle: float = 0.0
     end_angle: float = 90.0
-    # Text box and callout: draw the box's border.
+    # Text box, callout and image: draw the box's border.
     border: bool = True
     # Image: the encoded image file (PNG or JPEG), base64.
     image: str = ""
@@ -185,6 +198,11 @@ class DiagramObject:
     # Locked against moving and resizing. Saved as the annotation's Locked
     # flag, which other PDF editors honour too.
     locked: bool = False
+    # Polyline risk contours: spread each row's frequency evenly along the
+    # line instead of applying it at every point (core.risk).
+    spread: bool = False
+    # Listed in the page's standard legend under its name (core.legend).
+    in_legend: bool = False
 
     def renew_uid(self) -> None:
         """Give a copied object an identity of its own."""
@@ -201,7 +219,12 @@ class DiagramObject:
 
     @property
     def is_contour(self) -> bool:
-        return self.kind in ("polyline_contour", "point_contour")
+        """True for every contour, merged by reference or summed by risk."""
+        return self.kind in CONTOUR_KINDS
+
+    @property
+    def is_risk_contour(self) -> bool:
+        return self.kind in ("polyline_risk_contour", "point_risk_contour")
 
     @property
     def is_measurement(self) -> bool:
@@ -280,6 +303,25 @@ class DiagramObject:
             return self._text_preview()
         return self._measure_inline()
 
+    def label_lines(self, fallback: str) -> list:
+        """The text drawn beside a line, polyline, polygon, ellipse or angle,
+        on the canvas and in the exported PDF. With the name: 'Name: value',
+        or the name followed by one measurement per line. Without it, the
+        measurements alone. `fallback` stands in for a measurement's missing
+        name; a plain markup with no name of its own gets no label."""
+        ms = self.measurements() if self.is_measurement else []
+        if not self.show_label:
+            if len(ms) == 1:
+                return [ms[0][1]]
+            return [f"{lbl}: {val}" for lbl, val in ms]
+        if not ms:
+            name = self.name or (fallback if self.is_measurement else "")
+            return [name] if name else []
+        name = self.name or fallback
+        if len(ms) == 1:
+            return [f"{name}: {ms[0][1]}"]
+        return [name] + [f"{lbl}: {val}" for lbl, val in ms]
+
     def display_short(self) -> str:
         """Compact value label drawn on the canvas."""
         return self._measure_inline() or self.name
@@ -323,6 +365,7 @@ class DiagramObject:
             "measures": self.measures,
             "uid": self.uid,
             "measured": self.measured,
+            "show_label": self.show_label,
             "opacity": self.opacity,
             "fill_opacity": self.fill_opacity,
             "line_ends": self.line_ends,
@@ -333,6 +376,8 @@ class DiagramObject:
             "comment": self.comment,
             "hidden": self.hidden,
             "locked": self.locked,
+            "spread": self.spread,
+            "in_legend": self.in_legend,
         }
 
     @classmethod
@@ -364,6 +409,8 @@ class DiagramObject:
             measures=d.get("measures", {}),
             uid=d.get("uid") or uuid.uuid4().hex,
             measured=d.get("measured", True),
+            # Before show_label existed, a plain markup had no label at all.
+            show_label=d.get("show_label", d.get("measured", True)),
             opacity=d.get("opacity", 1.0),
             fill_opacity=d.get("fill_opacity", 1.0),
             line_ends=list(d.get("line_ends", [])),
@@ -374,4 +421,6 @@ class DiagramObject:
             comment=d.get("comment", ""),
             hidden=d.get("hidden", False),
             locked=d.get("locked", False),
+            spread=d.get("spread", False),
+            in_legend=d.get("in_legend", False),
         )

@@ -90,6 +90,8 @@ def unify_styles(objects: list) -> List[str]:
     styles: dict = {}
     clashes: dict = {}
     for obj in objects:
+        if obj.is_risk_contour:
+            continue    # no reference: coloured by decade (core.risk)
         for level in obj.levels:
             key = _ref_key(level.get("reference", ""))
             style = _level_style(level)
@@ -109,10 +111,11 @@ def unify_styles(objects: list) -> List[str]:
 def build_contour_groups(contour_objs: list, scale_factor: float,
                          default_color: str = "") -> list:
     """Group contour levels across all contour objects by reference label,
-    union each group, and return an ordered list of:
+    union each group, and return an ordered list of the following (risk
+    contours, which core.risk sums instead, are skipped):
 
         {"reference": str, "color": "#rrggbb", "width": float,
-         "polygons": [Polygon, ...], "top": int}
+         "polygons": [Polygon, ...], "top": int, "key": "ref:<normalized>"}
 
     "top" is the position in `contour_objs` of the last object that adds to
     the group: the merged boundary is drawn at that object's layer.
@@ -136,6 +139,8 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
     tops: dict = {}         # key -> position of the last object adding to it
 
     for n, obj in enumerate(contour_objs):
+        if obj.is_risk_contour:
+            continue    # summed, not merged: see core.risk
         for level in obj.levels:
             ref = str(level.get("reference", "")).strip()
             key = _ref_key(ref)
@@ -169,5 +174,6 @@ def build_contour_groups(contour_objs: list, scale_factor: float,
             "width": widths[key],
             "polygons": polygons,
             "top": tops[key],
+            "key": "ref:" + key,
         })
     return groups

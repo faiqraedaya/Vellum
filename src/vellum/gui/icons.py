@@ -107,6 +107,15 @@ _GLYPHS = {
     "path-offset": (
         '<path d="m3 12 5-6 4 4 6.5-7"/><path d="m3 20 5-6 4 4 6.5-7"/>'
     ),
+    # Risk contours: two sources whose reach overlaps, for risks that add.
+    "targets-overlap": (
+        '<circle cx="9" cy="12" r="6"/><circle cx="15" cy="12" r="6"/>'
+        '<circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/>'
+    ),
+    "path-overlap": (
+        '<path d="m2 17 4-5 3.5 3.5L14 10"/><circle cx="16" cy="9" r="6"/>'
+        '<circle cx="16" cy="9" r="1"/>'
+    ),
 
     # -- Grid and snapping ---------------------------------------------------
     # The snap glyphs share one motif: the square marker the canvas draws on
@@ -156,6 +165,12 @@ _GLYPHS = {
     "close": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
 
     # -- Side panels ---------------------------------------------------------
+    # Short swatches beside long labels: a legend, set apart from the
+    # objects list's bullets.
+    "legend": (
+        '<path d="M3 6h4"/><path d="M3 12h4"/><path d="M3 18h4"/>'
+        '<path d="M11 6h10"/><path d="M11 12h10"/><path d="M11 18h10"/>'
+    ),
     "list": (
         '<path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/>'
         '<path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/>'
@@ -182,10 +197,142 @@ _GLYPHS = {
         '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/>'
         '<path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
     ),
+    "lock-open": (
+        '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/>'
+        '<path d="M7 11V7a5 5 0 0 1 9.9-1"/>'
+    ),
+    "eye": (
+        '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0'
+        ' 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/>'
+        '<circle cx="12" cy="12" r="3"/>'
+    ),
     "chevron-down": '<path d="m6 9 6 6 6-6"/>',
     "chevron-up": '<path d="m18 15-6-6-6 6"/>',
     "chevron-left": '<path d="m15 18-6-6 6-6"/>',
     "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+
+    # -- Context menus -------------------------------------------------------
+    "scissors": (
+        '<circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/>'
+        '<path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/>'
+        '<path d="M14.8 14.8 20 20"/>'
+    ),
+    "copy": (
+        '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+        '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
+    ),
+    "copy-plus": (
+        '<path d="M15 12v6"/><path d="M12 15h6"/>'
+        '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+        '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
+    ),
+    "copy-x": (
+        '<path d="m12 12 6 6"/><path d="m12 18 6-6"/>'
+        '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+        '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
+    ),
+    "square-x": (
+        '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/>'
+        '<path d="m15 9-6 6"/><path d="m9 9 6 6"/>'
+    ),
+    "clipboard": (
+        '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/>'
+        '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6'
+        'a2 2 0 0 1 2-2h2"/>'
+    ),
+    "trash": (
+        '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>'
+        '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>'
+        '<path d="M10 11v6"/><path d="M14 11v6"/>'
+    ),
+    "map-pin": (
+        '<path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0'
+        'C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/>'
+        '<circle cx="12" cy="10" r="3"/>'
+    ),
+    "pipette": (
+        '<path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/>'
+        '<path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3'
+        'l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/>'
+    ),
+    "brush": (
+        '<path d="m9.06 11.9 8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08"/>'
+        '<path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02'
+        ' 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z"/>'
+    ),
+    "circle-plus": (
+        '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/><path d="M12 8v8"/>'
+    ),
+    "circle-minus": '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
+    "file": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+    ),
+    "file-pen": (
+        '<path d="M12.5 22H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v9.5"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<path d="M13.378 15.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854'
+        'l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/>'
+    ),
+    "external-link": (
+        '<path d="M15 3h6v6"/><path d="M10 14 21 3"/>'
+        '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
+    ),
+    "pencil": (
+        '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83'
+        'l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/>'
+        '<path d="m15 5 4 4"/>'
+    ),
+    "rotate-ccw": (
+        '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+        '<path d="M3 3v5h5"/>'
+    ),
+
+    # -- Menu bar ------------------------------------------------------------
+    "history": (
+        '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+        '<path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>'
+    ),
+    "camera": (
+        '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9'
+        'a2 2 0 0 0-2-2h-3l-2.5-3z"/>'
+        '<circle cx="12" cy="13" r="3"/>'
+    ),
+    "log-out": (
+        '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>'
+        '<path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>'
+    ),
+    "undo": (
+        '<path d="M9 14 4 9l5-5"/>'
+        '<path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>'
+    ),
+    "redo": (
+        '<path d="m15 14 5-5-5-5"/>'
+        '<path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/>'
+    ),
+    "square-dashed": (
+        '<path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/>'
+        '<path d="M21 19a2 2 0 0 1-2 2"/><path d="M5 21a2 2 0 0 1-2-2"/>'
+        '<path d="M9 3h1"/><path d="M9 21h1"/><path d="M14 3h1"/><path d="M14 21h1"/>'
+        '<path d="M3 9v1"/><path d="M21 9v1"/><path d="M3 14v1"/><path d="M21 14v1"/>'
+    ),
+    "eraser": (
+        '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6'
+        'c1 1 1 2.5 0 3.4L13 21"/>'
+        '<path d="M22 21H7"/><path d="m5 11 9 9"/>'
+    ),
+    "maximize": (
+        '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/>'
+        '<path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'
+    ),
+    "zoom-in": (
+        '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>'
+        '<path d="M11 8v6"/><path d="M8 11h6"/>'
+    ),
+    "zoom-out": (
+        '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>'
+        '<path d="M8 11h6"/>'
+    ),
 }
 
 _SVG = (
@@ -217,6 +364,8 @@ _TOOL_GLYPH = {
     Tool.ADD_IMAGE: "image",
     Tool.ADD_POINT_CONTOUR: "target",
     Tool.ADD_POLYLINE_CONTOUR: "path-offset",
+    Tool.ADD_POINT_RISK_CONTOUR: "targets-overlap",
+    Tool.ADD_POLYLINE_RISK_CONTOUR: "path-overlap",
 }
 
 _ACTION_GLYPH = {
@@ -234,10 +383,56 @@ _ACTION_GLYPH = {
     "document": "info",
     "pages": "files",
     "properties": "settings-2",
+    "legend": "legend",
     "search": "search",
     "filter": "filter",
     "hidden": "eye-off",
     "locked": "lock",
+    # Context menu entries
+    "cut": "scissors",
+    "copy": "copy",
+    "paste": "clipboard",
+    "duplicate": "copy-plus",
+    "delete": "trash",
+    "copy-coordinates": "map-pin",
+    "copy-cursor": "crosshair",
+    "copy-format": "pipette",
+    "paste-format": "brush",
+    "lock": "lock",
+    "unlock": "lock-open",
+    "hide": "eye-off",
+    "show": "eye",
+    "insert-vertex": "circle-plus",
+    "delete-vertex": "circle-minus",
+    "close": "close",
+    "close-all": "copy-x",
+    "close-others": "square-x",
+    "save-as": "file-pen",
+    "reveal": "folder-open",
+    "insert-page": "file-plus",
+    "blank-page": "file",
+    "from-file": "folder-open",
+    "extract": "external-link",
+    "rename": "pencil",
+    "reset": "rotate-ccw",
+    # Menu bar entries
+    "recent": "history",
+    "recent-file": "file",
+    "export-image": "image",
+    "snapshot": "camera",
+    "quit": "log-out",
+    "undo": "undo",
+    "redo": "redo",
+    "select-all": "square-dashed",
+    "clear-all": "eraser",
+    "find": "search",
+    "fit": "maximize",
+    "zoom-in": "zoom-in",
+    "zoom-out": "zoom-out",
+    "edit-legend": "pencil",
+    "grid-spacing": "grid",
+    "commands": "help",
+    "about": "info",
 }
 
 
@@ -289,16 +484,19 @@ def icon(name: str, *, size: int = 0, ratio: float = 2.0) -> QIcon:
     active = Tokens.ink_hex(Tokens.INK_SECONDARY)
     selected = Tokens.ink_hex(Tokens.INK_PRIMARY)
 
+    # Rendered once and shared by the four slots that use it.
+    selected_pixmap = _pixmap(name, selected, size, ratio)
+
     result = QIcon()
     result.addPixmap(_pixmap(name, rest, size, ratio), QIcon.Normal, QIcon.Off)
     result.addPixmap(_pixmap(name, active, size, ratio), QIcon.Active, QIcon.Off)
-    result.addPixmap(_pixmap(name, selected, size, ratio), QIcon.Normal, QIcon.On)
-    result.addPixmap(_pixmap(name, selected, size, ratio), QIcon.Active, QIcon.On)
+    result.addPixmap(selected_pixmap, QIcon.Normal, QIcon.On)
+    result.addPixmap(selected_pixmap, QIcon.Active, QIcon.On)
     # A selected row gets its own pixmap: left to itself Qt generates one by
     # blending the icon with the highlight colour, which puts a blue-tinted
     # glyph in a set that is otherwise entirely ink.
-    result.addPixmap(_pixmap(name, selected, size, ratio), QIcon.Selected, QIcon.Off)
-    result.addPixmap(_pixmap(name, selected, size, ratio), QIcon.Selected, QIcon.On)
+    result.addPixmap(selected_pixmap, QIcon.Selected, QIcon.Off)
+    result.addPixmap(selected_pixmap, QIcon.Selected, QIcon.On)
     result.addPixmap(_pixmap(name, Tokens.ink_hex(Tokens.INK_DISABLED), size, ratio),
                      QIcon.Disabled, QIcon.Off)
     return result
@@ -321,6 +519,8 @@ _KIND_GLYPH = {
     "image": "image",
     "polyline_contour": "path-offset",
     "point_contour": "target",
+    "polyline_risk_contour": "path-overlap",
+    "point_risk_contour": "targets-overlap",
 }
 
 

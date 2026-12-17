@@ -3,12 +3,16 @@
 Each row carries everything needed to trace a number back to its source:
 the document and page, the page's calibration and check point, every
 measurement in its own column at full precision, and contour levels as
-separate fields. Numbers are written as Python floats (full precision); the
+separate fields (a risk contour's risks in level_risks, per year). A risk
+contour spread along its line also gives spread "yes", spread_line_length
+(in scale_unit) and each row's frequency per unit length in level_lambdas
+(/yr per unit). Numbers are written as Python floats (full precision); the
 rounded, human-readable form is in the "measurements" column.
 """
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from .models import DiagramObject, ScaleInfo
+from .models import CONTOUR_KINDS, DiagramObject, ScaleInfo
+from .risk import line_length
 
 # Measurement columns, from the keys of DiagramObject.measures. Lengths are
 # in the row's unit, areas in that unit squared, angles in degrees.
@@ -18,14 +22,14 @@ MEASURE_FIELDS = ("length", "perimeter", "area", "circumference",
 FIELDNAMES = [
     "document", "page", "type", "name", "timestamp",
     "unit", "value", *MEASURE_FIELDS, "measurements",
-    "level_references", "level_distances", "level_colors",
+    "level_references", "level_distances", "level_risks", "level_colors",
+    "spread", "spread_line_length", "level_lambdas",
     "calibrated", "scale_pixel_distance", "scale_real_distance", "scale_unit",
     "origin_image_x", "origin_image_y", "origin_world_x", "origin_world_y",
     "rotation_deg", "check_error", "check_error_pct",
     "world_points", "image_points",
 ]
 
-_CONTOUR_KINDS = ("polyline_contour", "point_contour")
 
 
 def _points(pts: Sequence[Tuple[float, float]]) -> str:
@@ -52,7 +56,10 @@ def rows(objects: List[DiagramObject], *, document: str, page: str, scale: Scale
     }
     out = []
     for obj in objects:
-        has_value = obj.kind not in ("point", *_CONTOUR_KINDS)
+        world = [to_world(x, y) for x, y in obj.points]
+        spread = obj.kind == "polyline_risk_contour" and obj.spread
+        length = line_length(world) if spread else 0.0
+        has_value = obj.kind not in ("point", *CONTOUR_KINDS)
         row = {
             "document": document, "page": page,
             "type": obj.kind, "name": obj.name, "timestamp": obj.timestamp,
@@ -63,9 +70,15 @@ def rows(objects: List[DiagramObject], *, document: str, page: str, scale: Scale
             "level_references": "; ".join(str(lv.get("reference", "")) for lv in obj.levels),
             "level_distances": "; ".join(repr(float(lv.get("distance", 0.0) or 0.0))
                                          for lv in obj.levels),
+            "level_risks": "; ".join(repr(float(lv["risk"])) for lv in obj.levels
+                                     if "risk" in lv),
             "level_colors": "; ".join(str(lv.get("color", "")) for lv in obj.levels),
+            "spread": "yes" if spread else "",
+            "spread_line_length": length if spread else "",
+            "level_lambdas": "; ".join(repr(float(lv["risk"]) / length) for lv in obj.levels)
+                             if spread and length > 0 else "",
             **calibration,
-            "world_points": _points([to_world(x, y) for x, y in obj.points]),
+            "world_points": _points(world),
             "image_points": _points(obj.points),
         }
         out.append(row)

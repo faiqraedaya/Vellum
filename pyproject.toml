@@ -5,6 +5,7 @@ description = "Mark up images and PDFs with scaled measurements, annotations and
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "contourpy>=1.4.0",
     "fonttools>=4.66.1",
     "pymupdf>=1.27.2.3",
     "pyside6>=6.11.1",

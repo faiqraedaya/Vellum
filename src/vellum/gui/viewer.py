@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple
 import fitz  # PyMuPDF
 from PySide6.QtCore import QByteArray, QEvent, QPoint, Qt, QPointF, QRect, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QFontInfo, QFontMetrics, QImage, QPainter, QPalette, QPen,
+    QBrush, QColor, QFont, QFontInfo, QFontMetricsF, QImage, QPainter, QPalette, QPen,
     QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
@@ -19,13 +19,16 @@ from PySide6.QtWidgets import (
 from PySide6.QtSvg import QSvgRenderer
 
 from ..core.constants import Tool
-from ..core import calibration, contours, measure, page_labels, pages, snap
+from ..core import calibration, contours, legend, measure, page_labels, pages, risk, snap
 from .dialogs import (
-    ContourLevelsDialog, LegendTitleDialog, NameDialog,
+    ContourLevelsDialog, NameDialog, RiskLevelsDialog, RiskStyleDialog,
     ScaleCoordsDialog, ScaleDistanceDialog, SetOriginDialog, TextBoxDialog,
     textbox_fields,
 )
-from ..core.models import DiagramObject, Point, ScaleInfo, callout_leader, is_svg, now_stamp
+from ..core.models import (
+    CONTOUR_KINDS, POINT_CONTOUR_KINDS, POLYLINE_CONTOUR_KINDS, DiagramObject, Point,
+    ScaleInfo, callout_leader, is_svg, now_stamp,
+)
 from ..core.pdf_export import ExportStyle, PageMarkup, arc_points, arrowhead
 from ..core.pdf_import import PageImport, import_markups
 from . import icons
@@ -33,6 +36,7 @@ from .theme import Tokens as T
 
 _HIT_R      = 8   # hit-test radius in screen pixels
 _DRAG_THRESH = 4  # pixels before a press becomes a drag
+_LEGEND_HANDLE = 8  # side of a selected legend's corner handles, screen pixels
 _MAX_UNDO   = 100 # maximum retained undo steps (per page)
 # Wait this long after the view stops changing before redrawing the PDF page
 # sharp: long enough to skip every frame of a pan or zoom, short enough to
@@ -64,9 +68,17 @@ _SEARCH_PAD_PX = 3    # screen pixels
 # an ellipse or rectangle, to a square box). Shift overrides snapping.
 _LOCKABLE_TOOLS = {
     Tool.ADD_LINE, Tool.ADD_ANGLE, Tool.ADD_POLYGON, Tool.ADD_POLYLINE,
-    Tool.ADD_POLYLINE_CONTOUR, Tool.ADD_ELLIPSE, Tool.ADD_ARROW, Tool.ADD_RECTANGLE,
-    Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS,
+    Tool.ADD_POLYLINE_CONTOUR, Tool.ADD_POLYLINE_RISK_CONTOUR, Tool.ADD_ELLIPSE,
+    Tool.ADD_ARROW, Tool.ADD_RECTANGLE, Tool.SET_SCALE_DISTANCE, Tool.SET_SCALE_COORDS,
 }
+# Tools that place a contour, and so need a scale; and, of those, the ones
+# that place a polyline (clicked vertex by vertex) and a risk contour.
+_CONTOUR_TOOLS = {Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR,
+                  Tool.ADD_POINT_RISK_CONTOUR, Tool.ADD_POLYLINE_RISK_CONTOUR}
+_POLYLINE_CONTOUR_TOOLS = {Tool.ADD_POLYLINE_CONTOUR: "polyline_contour",
+                           Tool.ADD_POLYLINE_RISK_CONTOUR: "polyline_risk_contour"}
+_POINT_CONTOUR_TOOLS = {Tool.ADD_POINT_CONTOUR: "point_contour",
+                        Tool.ADD_POINT_RISK_CONTOUR: "point_risk_contour"}
 # Tools that do not place points, so never snap.
 _NON_PLACING_TOOLS = {Tool.PAN, Tool.SELECT, Tool.ZOOM_RECT}
 
@@ -83,6 +95,8 @@ _KIND_COLOR = {
     "textbox":  QColor(T.MARK_TEXTBOX),
     "polyline_contour": QColor(T.MARK_CONTOUR),
     "point_contour":    QColor(T.MARK_CONTOUR),
+    "polyline_risk_contour": QColor(T.MARK_CONTOUR),
+    "point_risk_contour":    QColor(T.MARK_CONTOUR),
     "arrow":     QColor(T.MARK_MARKUP),
     "rectangle": QColor(T.MARK_MARKUP),
     "arc":       QColor(T.MARK_MARKUP),
@@ -140,6 +154,44 @@ def _point_in_polygon(px, py, poly) -> bool:
             inside = not inside
         j = i
     return inside
+
+
+def _polygon(points) -> QPolygonF:
+    """A QPolygonF through `points` ([x, y] pairs), copied in as one block:
+    a risk contour line can run to thousands of points, and a QPointF made
+    per point costs about three times as long. A QPolygonF stores its points
+    as (x, y) pairs of qreal, which is double on desktop builds of Qt, so
+    its storage is an (n, 2) float64 array."""
+    import numpy as np
+    import shiboken6
+
+    xy = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    poly = QPolygonF()
+    poly.resize(len(xy))
+    if len(xy):
+        store = shiboken6.VoidPtr(poly.data(), xy.nbytes, True)
+        np.frombuffer(store, dtype=np.float64).reshape(-1, 2)[:] = xy
+    return poly
+
+
+# Most points in one piece of a contour line as drawn (_polyline_pieces).
+_CONTOUR_PIECE_POINTS = 256
+
+
+def _polyline_pieces(points) -> List[Tuple[QRectF, QPolygonF]]:
+    """The polyline through `points` ([x, y] pairs) cut into pieces of at
+    most _CONTOUR_PIECE_POINTS segments, each (its bounding box, polygon).
+    Each piece starts at the last point of the one before, so together they
+    draw the whole line. A repaint strokes only the pieces on screen: zoomed
+    in, that is a small part of a long contour line."""
+    import numpy as np
+
+    xy = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    pieces = []
+    for start in range(0, max(len(xy) - 1, 1), _CONTOUR_PIECE_POINTS):
+        poly = _polygon(xy[start:start + _CONTOUR_PIECE_POINTS + 1])
+        pieces.append((poly.boundingRect(), poly))
+    return pieces
 
 
 def _snap_cardinal(base: QPointF, pos: QPointF) -> QPointF:
@@ -286,7 +338,8 @@ class PageState:
     undo_stack: List[dict] = field(default_factory=list)
     redo_stack: List[dict] = field(default_factory=list)
 
-    legend_title: str = "Legend"
+    # The page's two legends (core.legend); legend_visible shows or hides both.
+    legends: Dict[str, legend.LegendSettings] = field(default_factory=legend.default_legends)
     legend_visible: bool = True
 
 
@@ -319,6 +372,11 @@ class DocumentTab:
     # Pages moved, inserted, deleted or relabelled since opening or saving:
     # changes the per-page state comparison against `baseline` cannot see.
     structure_changed: bool = False
+    # How the summed risk contour lines are drawn on every page: stroke
+    # width (image px) and decade colours (core.risk.decade_color). Saved in
+    # each page's data, as the PDF has no document-wide Vellum data.
+    risk_line_width: float = contours.DEFAULT_CONTOUR_WIDTH
+    risk_ramp: tuple = T.RISK_RAMP
 
     def page(self, index: int) -> PageState:
         """Return the PageState for `index`, creating it on first access."""
@@ -357,6 +415,7 @@ class ImageViewer(QWidget):
     selection_changed     = Signal(list)
     delete_requested      = Signal()
     properties_requested  = Signal()      # show the selection's properties
+    legend_requested      = Signal(str)   # show the settings of this legend (core.legend key)
 
     # Tab lifecycle
     tab_changed          = Signal(int)     # active tab index changed (or -1)
@@ -414,8 +473,16 @@ class ImageViewer(QWidget):
 
         # Contour render cache (rebuilt only when the signature changes)
         self._contour_cache: list = []
+        self._contour_rings: list = []    # per group: its rings' pieces (_polyline_pieces)
         self._contour_cache_sig = None
-        self._legend_rect: Optional[QRectF] = None   # last drawn legend bounds (screen)
+        # Last drawn legend boxes, screen px, by legend key; the legend
+        # clicked last, shown with corner handles; and a legend being dragged:
+        # (key, -1 to move it or the corner dragged to resize it (0 top left,
+        # clockwise), press position, box at press, text px at press, undo
+        # snapshot, moved yet), screen px.
+        self._legend_rects: Dict[str, QRectF] = {}
+        self._legend_selected: Optional[str] = None
+        self._legend_drag: Optional[tuple] = None
 
         # Arrow-key nudge burst tracking
         self._nudge_burst_active = False
@@ -635,12 +702,16 @@ class ImageViewer(QWidget):
             self._page.redo_stack = val
 
     @property
-    def legend_title(self) -> str:
-        return self._page.legend_title if self._page else "Legend"
-    @legend_title.setter
-    def legend_title(self, val):
-        if self._page is not None:
-            self._page.legend_title = val
+    def legends(self) -> Dict[str, legend.LegendSettings]:
+        return self._page.legends if self._page else legend.default_legends()
+
+    @property
+    def risk_line_width(self) -> float:
+        return self._active.risk_line_width if self._active else contours.DEFAULT_CONTOUR_WIDTH
+
+    @property
+    def risk_ramp(self) -> tuple:
+        return self._active.risk_ramp if self._active else T.RISK_RAMP
 
     @property
     def legend_visible(self) -> bool:
@@ -784,6 +855,7 @@ class ImageViewer(QWidget):
         self._sel_drag_active = False
         self._sel_press_obj = -1
         self._sel_press_pos = None
+        self._legend_drag = None
         self._zoom_rect_start = None
         self._box_sel_start = None
         self._box_sel_base = set()
@@ -965,15 +1037,41 @@ class ImageViewer(QWidget):
         o = self._world_to_img(0.0, 0.0)
         return self._grid_spacing_world / sf, (o.x(), o.y())
 
-    def edit_legend_title(self):
-        if self._active is None:
+    def set_legend(self, key: str, settings: legend.LegendSettings) -> None:
+        """Give the active page's legend `key` the settings `settings`, as
+        one undoable change."""
+        if self._page is None or self._page.legends[key] == settings:
             return
-        dlg = LegendTitleDialog(self.legend_title, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._push_undo()
-            self.legend_title = dlg.title() or "Legend"
-            self.objects_changed.emit()
-            self.update()
+        self._push_undo()
+        self._page.legends[key] = settings
+        self.objects_changed.emit()
+        self.update()
+
+    def legend_entries(self) -> Dict[str, List[dict]]:
+        """Every entry each legend on the active page could show (core.legend
+        .entries), before the user's order, hiding and labels."""
+        return legend.entries(self._contour_groups(), self.objects,
+                              {k: c.name() for k, c in _KIND_COLOR.items()})
+
+    def edit_risk_style(self):
+        """Set the stroke width and decade colours of the summed risk contour
+        lines on every page of the active document. Not undoable: undo
+        history is per page, and this belongs to no one page (as Show
+        legend)."""
+        tab = self._active
+        if tab is None:
+            return
+        dlg = RiskStyleDialog(tab.risk_line_width, tab.risk_ramp, T.RISK_RAMP, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        # Qt names colours in lower case, the theme in upper case.
+        if (dlg.width() == tab.risk_line_width
+                and [c.lower() for c in dlg.colors()] == [c.lower() for c in tab.risk_ramp]):
+            return
+        tab.risk_line_width, tab.risk_ramp = dlg.width(), dlg.colors()
+        # Saved with the document, so it counts as a change to it.
+        self.objects_changed.emit()
+        self.update()
 
     @property
     def current_page(self) -> int:
@@ -1077,8 +1175,20 @@ class ImageViewer(QWidget):
         cannot draw stay part of the rendered page."""
         tab = self._active
         tab.pages.clear()
-        for idx, imp in import_markups(tab.pdf_doc, tab.pdf_dpi).items():
+        imported = import_markups(tab.pdf_doc, tab.pdf_dpi)
+        for idx, imp in imported.items():
             self._apply_import(tab.page(idx), imp)
+        # Every page Vellum saved carries the document's risk style; take the
+        # first. Colours for a different number of decades than this
+        # version's ramp cannot be matched to decades, so they are not used.
+        pages = [imp for _, imp in sorted(imported.items())]
+        tab.risk_line_width = next(
+            (imp.risk_line_width for imp in pages if imp.risk_line_width is not None),
+            contours.DEFAULT_CONTOUR_WIDTH)
+        tab.risk_ramp = next(
+            (tuple(imp.risk_ramp) for imp in pages
+             if imp.risk_ramp is not None and len(imp.risk_ramp) == len(T.RISK_RAMP)),
+            T.RISK_RAMP)
         clashes = self._unify_contour_styles()
         tab.baseline = self._pages_dict(tab)
         return clashes
@@ -1115,7 +1225,7 @@ class ImageViewer(QWidget):
         ps.origin_world = imp.origin_world
         ps.rotation_deg = imp.rotation_deg
         ps.check_point = imp.check_point
-        ps.legend_title = imp.legend_title
+        ps.legends = imp.legends
         ps.legend_visible = imp.legend_visible
         for obj in ps.objects:
             if obj.kind != "point":
@@ -1345,6 +1455,16 @@ class ImageViewer(QWidget):
         if self.current_tool == Tool.ZOOM_RECT:
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
+        if self.current_tool in (Tool.PAN, Tool.SELECT) and screen_pos is not None \
+                and not (self._panning or self._vtx_drag_active or self._sel_drag_active):
+            corner = self._hit_legend_handle(screen_pos)
+            if corner >= 0:
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor if corner in (0, 2)
+                               else Qt.CursorShape.SizeBDiagCursor)
+                return
+            if self._hit_legend(screen_pos) is not None:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                return
         if self.current_tool == Tool.SELECT:
             if self._panning or self._vtx_drag_active or self._sel_drag_active:
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -1589,8 +1709,8 @@ class ImageViewer(QWidget):
         # contour boundary goes in at the layer of its topmost contour.
         contour_idx = [i for i, o in enumerate(self.objects) if o.is_contour and not o.hidden]
         rings_at: dict = {}
-        for g in self._contour_groups():
-            rings_at.setdefault(contour_idx[g["top"]], []).append(g)
+        for g, rings in zip(self._contour_groups(), self._contour_rings):
+            rings_at.setdefault(contour_idx[g["top"]], []).append((g, rings))
         for i, obj in enumerate(self.objects):
             if obj.hidden:
                 continue
@@ -1622,10 +1742,10 @@ class ImageViewer(QWidget):
                 self._paint_arc(painter, obj, selected)
             elif obj.kind == "image":
                 self._paint_image(painter, obj, selected)
-            elif obj.kind in ("polyline_contour", "point_contour"):
+            elif obj.kind in CONTOUR_KINDS:
                 self._paint_contour_skeleton(painter, obj, selected)
 
-            if selected and obj.kind not in ("point", "point_contour") and not obj.locked:
+            if selected and obj.kind not in ("point", *POINT_CONTOUR_KINDS) and not obj.locked:
                 self._paint_vertex_handles(painter, obj.points)
 
     def _label_color(self, obj: DiagramObject, selected: bool) -> QColor:
@@ -1658,24 +1778,15 @@ class ImageViewer(QWidget):
 
     def _paint_obj_label(self, painter, anchor: QPointF, obj, fallback: str,
                          selected: bool = False):
-        """Draw an object's name + all its measurements near `anchor` (baseline
-        of the first line). A single measurement reads 'Name: value'; multiple
-        measurements are listed one per line under the name. The text is drawn in
-        the object's own colour (red when selected)."""
+        """Draw an object's label (DiagramObject.label_lines) near `anchor`
+        (baseline of the first line), in the object's own colour (red when
+        selected)."""
         if not self._show_labels:
             return
-        name = obj.name or fallback
-        ms = obj.measurements()
         painter.setPen(self._label_color(obj, selected))
-        if len(ms) <= 1:
-            text = f"{name}: {ms[0][1]}" if ms else name
-            painter.drawText(anchor, text)
-            return
         line_h = painter.fontMetrics().height()
-        painter.drawText(anchor, name)
-        for i, (lbl, val) in enumerate(ms, start=1):
-            painter.drawText(QPointF(anchor.x(), anchor.y() + i * line_h),
-                             f"{lbl}: {val}")
+        for i, text in enumerate(obj.label_lines(fallback)):
+            painter.drawText(QPointF(anchor.x(), anchor.y() + i * line_h), text)
 
     def _paint_distance(self, painter, obj, selected):
         if len(obj.points) < 2:
@@ -1684,9 +1795,8 @@ class ImageViewer(QWidget):
         sp1 = self._img_to_screen(QPointF(*obj.points[1]))
         painter.setPen(self._obj_pen(obj, selected))
         painter.drawLine(sp0, sp1)
-        if obj.is_measurement:
-            mid = QPointF((sp0.x() + sp1.x()) / 2, (sp0.y() + sp1.y()) / 2)
-            self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Line", selected)
+        mid = QPointF((sp0.x() + sp1.x()) / 2, (sp0.y() + sp1.y()) / 2)
+        self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Line", selected)
 
     def _paint_angle(self, painter, obj, selected):
         if len(obj.points) < 3:
@@ -1714,10 +1824,9 @@ class ImageViewer(QWidget):
         painter.setPen(pen)
         painter.drawPolygon(QPolygonF(sps))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if obj.is_measurement:
-            cx = sum(s.x() for s in sps) / len(sps)
-            cy = sum(s.y() for s in sps) / len(sps)
-            self._paint_obj_label(painter, QPointF(cx + 5, cy), obj, "Polygon", selected)
+        cx = sum(s.x() for s in sps) / len(sps)
+        cy = sum(s.y() for s in sps) / len(sps)
+        self._paint_obj_label(painter, QPointF(cx + 5, cy), obj, "Polygon", selected)
 
     def _paint_polyline(self, painter, obj, selected):
         if len(obj.points) < 2:
@@ -1726,10 +1835,9 @@ class ImageViewer(QWidget):
         painter.setPen(self._obj_pen(obj, selected))
         # One path, so a see-through line does not darken where it turns.
         painter.drawPolyline(QPolygonF(sps))
-        if obj.is_measurement:
-            mid = sps[len(sps) // 2]
-            self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Polyline",
-                                  selected)
+        mid = sps[len(sps) // 2]
+        self._paint_obj_label(painter, QPointF(mid.x() + 5, mid.y() - 5), obj, "Polyline",
+                              selected)
 
     def _paint_ellipse(self, painter, obj, selected):
         if len(obj.points) < 2:
@@ -1747,9 +1855,8 @@ class ImageViewer(QWidget):
         painter.setPen(self._obj_pen(obj, selected))
         painter.drawEllipse(rect)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if obj.is_measurement:
-            self._paint_obj_label(painter, QPointF(rect.center().x() + 5, rect.top() - 5),
-                                  obj, "Ellipse", selected)
+        self._paint_obj_label(painter, QPointF(rect.center().x() + 5, rect.top() - 5),
+                              obj, "Ellipse", selected)
 
     def _paint_arrow(self, painter, obj, selected):
         if len(obj.points) < 2:
@@ -1795,8 +1902,11 @@ class ImageViewer(QWidget):
             else:
                 painter.drawPixmap(rect, pic, QRectF(pic.rect()))
             painter.restore()
-        if selected or pic is None:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if obj.border:
+            painter.setPen(self._obj_pen(obj, selected))
+            painter.drawRect(rect)
+        elif selected or pic is None:
             painter.setPen(QPen(_SEL_COLOR if selected else _BBOX_COLOR, 1, Qt.PenStyle.DashLine))
             painter.drawRect(rect)
 
@@ -1890,7 +2000,7 @@ class ImageViewer(QWidget):
             return
         sps = [self._img_to_screen(QPointF(*p)) for p in obj.points]
         color = _SEL_COLOR if selected else _SKELETON_COLOR
-        if obj.kind == "point_contour":
+        if obj.kind in POINT_CONTOUR_KINDS:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(color))
             painter.drawEllipse(sps[0], 4.0, 4.0)
@@ -1899,7 +2009,7 @@ class ImageViewer(QWidget):
             painter.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
             for i in range(len(sps) - 1):
                 painter.drawLine(sps[i], sps[i + 1])
-        if self._show_labels and obj.name:
+        if self._show_labels and obj.show_label and obj.name:
             painter.setPen(color)
             painter.drawText(QPointF(sps[0].x() + 7, sps[0].y() - 6), obj.name)
 
@@ -1983,7 +2093,7 @@ class ImageViewer(QWidget):
             for i, sp in enumerate(pts_screen):
                 painter.drawText(QPointF(sp.x() + 7, sp.y() - 4), str(i + 1))
 
-        elif tool in (Tool.ADD_POLYLINE, Tool.ADD_POLYLINE_CONTOUR):
+        elif tool == Tool.ADD_POLYLINE or tool in _POLYLINE_CONTOUR_TOOLS:
             painter.setPen(QPen(_KIND_COLOR["polyline"], 2))
             for i in range(len(pts_screen) - 1):
                 painter.drawLine(pts_screen[i], pts_screen[i + 1])
@@ -2041,17 +2151,17 @@ class ImageViewer(QWidget):
     def _contour_signature(self):
         """Cheap signature of all contour geometry + levels + scale; used to
         avoid recomputing shapely unions on every repaint."""
-        sig = [round(self.scale_info.scale_factor, 9)]
+        sig = [round(self.scale_info.scale_factor, 9), self.risk_line_width, self.risk_ramp]
         for obj in self.objects:
             if not obj.is_contour or obj.hidden:
                 continue
             sig.append((
-                obj.kind,
+                obj.kind, obj.spread,
                 tuple((round(x, 3), round(y, 3)) for x, y in obj.points),
                 tuple((str(l.get("reference", "")),
                        round(float(l.get("distance", 0) or 0), 6),
                        round(float(l.get("width", 0) or 0), 3),
-                       l.get("color", "")) for l in obj.levels),
+                       l.get("color", ""), l.get("risk")) for l in obj.levels),
             ))
         return tuple(sig)
 
@@ -2062,87 +2172,199 @@ class ImageViewer(QWidget):
             self._contour_cache = contours.build_contour_groups(
                 contour_objs, self.scale_info.scale_factor,
                 default_color=T.contour(0),
+            ) + risk.build_risk_groups(
+                contour_objs, self.scale_info.scale_factor,
+                self.risk_ramp, self.risk_line_width,
             )
+            # Every ring as polygons in image px, made once here: a repaint
+            # maps them to the screen with the painter's transform, in C++,
+            # rather than point by point in Python.
+            self._contour_rings = [
+                [piece for exterior, interiors in g["polygons"]
+                 for ring in (exterior, *interiors) for piece in _polyline_pieces(ring)]
+                for g in self._contour_cache]
             self._contour_cache_sig = sig
         return self._contour_cache
 
-    def _draw_ring(self, painter: QPainter, ring_pts: list):
-        poly = QPolygonF([self._img_to_screen(QPointF(x, y)) for x, y in ring_pts])
-        painter.drawPolyline(poly)
-
     def _paint_contours(self, painter: QPainter, groups: list):
+        """Draw contour groups, each given as (group, its pieces from
+        _contour_rings). Only the pieces on screen are stroked."""
+        view = QRectF(self._screen_to_img(QPointF(0, self._canvas_top())),
+                      self._screen_to_img(QPointF(self.width(), self.height())))
         painter.save()
         painter.setBrush(Qt.BrushStyle.NoBrush)   # no fill, line only
-        for g in groups:
-            painter.setPen(QPen(QColor(g["color"]),
-                                self._screen_width(float(g.get("width", 2) or 2))))
-            for exterior, interiors in g["polygons"]:
-                self._draw_ring(painter, exterior)
-                for hole in interiors:
-                    self._draw_ring(painter, hole)
+        # Image px to screen, as _img_to_screen.
+        cx, cy = self._canvas_center()
+        painter.translate(cx - self._pan.x() * self._zoom, cy - self._pan.y() * self._zoom)
+        painter.scale(self._zoom, self._zoom)
+        for g, pieces in groups:
+            width = self._screen_width(float(g.get("width", 2) or 2))
+            # Cosmetic: the width is in screen px, unscaled by the transform.
+            pen = QPen(QColor(g["color"]), width)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            # A piece just off screen can still reach onto it by its stroke.
+            margin = width / self._zoom
+            left, right = view.left() - margin, view.right() + margin
+            top, bottom = view.top() - margin, view.bottom() + margin
+            for box, poly in pieces:
+                if (box.right() >= left and box.left() <= right
+                        and box.bottom() >= top and box.top() <= bottom):
+                    painter.drawPolyline(poly)
         painter.restore()
 
+    def _label_px(self) -> float:
+        return float(QFontInfo(self.font()).pixelSize())
+
+    def _legend_font_px(self, settings: legend.LegendSettings) -> float:
+        return settings.font_px or self._label_px()
+
+    def _legend_fonts(self, px: float) -> Tuple[QFont, QFont]:
+        """The legend's text and title fonts, `px` high. Set in points, which
+        take fractions, so a legend resized by dragging grows smoothly."""
+        font = QFont(self.font())
+        font.setPointSizeF(px * 72.0 / self.logicalDpiY())
+        title_font = QFont(font)
+        title_font.setBold(True)
+        return font, title_font
+
+    def _legend_area(self) -> QRectF:
+        """The part of the widget the legends are placed in: the canvas
+        below the tab bar."""
+        top = self._canvas_top()
+        return QRectF(0, top, self.width(), self.height() - top)
+
     def _paint_legend(self, painter: QPainter):
-        self._legend_rect = None
+        """The page's legends, over the canvas at a fixed size: where the
+        user dragged them in the window, or stacked down the top right
+        corner. They stay put as the drawing is zoomed and panned, and keep
+        their place as the window is resized. The PDF export puts them at
+        the same place on the page."""
+        self._legend_rects = {}
         if self._active is None or not self.legend_visible:
             return
-        groups = self._contour_groups()
-        if not groups:
-            return
-
+        all_entries = self.legend_entries()
+        boxes = []
+        for key in legend.LEGEND_KEYS:
+            settings = self.legends[key]
+            shown = legend.arrange(all_entries[key], settings)
+            if not settings.visible or not shown:
+                continue
+            px = self._legend_font_px(settings)
+            k = px / self._label_px()
+            font, title_font = self._legend_fonts(px)
+            fm, tfm = QFontMetricsF(font), QFontMetricsF(title_font)
+            w, h = legend.box_size(tfm.horizontalAdvance(settings.title),
+                                   [fm.horizontalAdvance(e["label"]) for e in shown],
+                                   fm.height(), k)
+            boxes.append((key, w, h, settings.pos, settings.title, shown, font, title_font, k))
+        area = self._legend_area()
+        corners = legend.place(area.width(), area.height(),
+                               [(key, w, h, pos) for key, w, h, pos, *_ in boxes])
         painter.save()
-        base_font = painter.font()
-        title_font = QFont(base_font)
-        title_font.setBold(True)
-        fm = QFontMetrics(base_font)
-        tfm = QFontMetrics(title_font)
-        line_h = fm.height() + 4
-        swatch_w = 26
-        gap = 6
-        pad = 8
+        for key, w, h, _, title, shown, font, title_font, k in boxes:
+            x, y = corners[key]
+            rect = QRectF(area.x() + x, area.y() + y, w, h)
+            self._legend_rects[key] = rect
+            self._paint_legend_box(painter, rect, title, shown, font, title_font, k)
+        rect = self._legend_rects.get(self._legend_selected)
+        if rect is not None:
+            painter.setPen(QPen(_SEL_COLOR, 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(rect)
+            painter.setBrush(QBrush(_HANDLE_COLOR))
+            half = _LEGEND_HANDLE / 2.0
+            for c in self._legend_corners(rect):
+                painter.drawRect(QRectF(c.x() - half, c.y() - half, _LEGEND_HANDLE, _LEGEND_HANDLE))
+        painter.restore()
 
-        title = self.legend_title or "Legend"
-        max_text = tfm.horizontalAdvance(title)
-        for g in groups:
-            max_text = max(max_text, swatch_w + gap + fm.horizontalAdvance(g["reference"]))
+    @staticmethod
+    def _legend_corners(rect: QRectF) -> List[QPointF]:
+        """A legend box's corners: top left, then clockwise."""
+        return [rect.topLeft(), rect.topRight(), rect.bottomRight(), rect.bottomLeft()]
 
-        box_w = pad * 2 + max_text
-        box_h = pad * 2 + line_h * (len(groups) + 1)
-        margin = 12
-        x = self.width() - box_w - margin
-        y = self._canvas_top() + margin
-        rect = QRectF(x, y, box_w, box_h)
-        self._legend_rect = rect
-
-        # The legend is app chrome sitting over the document, so it takes the
-        # canvas and the ink ladder rather than a colour of its own. Only the
-        # swatches carry colour - they are the data.
-        bg = QColor(T.CANVAS)
-        bg.setAlpha(235)
+    def _paint_legend_box(self, painter: QPainter, rect: QRectF, title: str, shown: list,
+                          font: QFont, title_font: QFont, k: float) -> None:
+        """One legend box at `rect`, screen px, its layout scaled by `k`
+        (text size / label size)."""
+        fm, tfm = QFontMetricsF(font), QFontMetricsF(title_font)
+        fh = fm.height()
+        pad, swatch_w = legend.PAD * k, legend.SWATCH_W * k
+        line_h = fh + legend.ROW_EXTRA * k
+        # The legend's box and text take the canvas and the ink ladder rather
+        # than a colour of their own. Only the swatches carry colour - they
+        # are the data.
         painter.setPen(QPen(QColor(T.ink_hex(T.SURFACE_BORDER_STRONG)), 1))
-        painter.setBrush(QBrush(bg))
+        painter.setBrush(QBrush(QColor(T.CANVAS)))
         painter.drawRect(rect)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        content_x = x + pad
+        cx = rect.x() + pad
         painter.setFont(title_font)
         painter.setPen(QColor(T.INK))
-        painter.drawText(QPointF(content_x, y + pad + tfm.ascent()), title)
+        painter.drawText(QPointF(cx, rect.y() + pad + tfm.ascent()), title)
 
-        painter.setFont(base_font)
-        for idx, g in enumerate(groups, start=1):
-            line_top = y + pad + line_h * idx
-            # Swatch reflects the contour's width, clamped so a thick line
-            # doesn't overflow the legend row.
-            sw = max(1.0, min(float(g.get("width", 3) or 3), float(fm.height())))
-            painter.setPen(QPen(QColor(g["color"]), sw))
-            sw_y = line_top + fm.height() / 2.0
-            painter.drawLine(QPointF(content_x, sw_y),
-                             QPointF(content_x + swatch_w, sw_y))
+        painter.setFont(font)
+        for idx, e in enumerate(shown, start=1):
+            top = rect.y() + pad + line_h * idx
+            # The swatch takes the line's width, clamped so a thick line
+            # stays inside its row. A note has none.
+            sw = max(k, min(e["width"] * k, fh))
+            sy = top + fh / 2.0
+            pen = QPen(QColor(e["color"] or T.INK), sw)
+            pen.setStyle(_PEN_STYLES.get(e["style"], Qt.PenStyle.SolidLine))
+            if e["swatch"] == "line":
+                painter.setPen(pen)
+                painter.drawLine(QPointF(cx, sy), QPointF(cx + swatch_w, sy))
+            elif e["swatch"] == "area":
+                if e["fill"]:
+                    fill = QColor(e["fill"])
+                    fill.setAlphaF(max(0.0, min(1.0, e["fill_opacity"])))
+                    painter.setBrush(QBrush(fill))
+                painter.setPen(pen)
+                painter.drawRect(QRectF(cx, top + fh * 0.15, swatch_w, fh * 0.7))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            elif e["swatch"] == "marker":
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(e["color"])))
+                painter.drawEllipse(QPointF(cx + swatch_w / 2.0, sy), fh * 0.3, fh * 0.3)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QColor(T.INK))
-            painter.drawText(QPointF(content_x + swatch_w + gap, line_top + fm.ascent()),
-                             g["reference"])
-        painter.restore()
+            painter.drawText(QPointF(cx + swatch_w + legend.GAP * k, top + fm.ascent()),
+                             e["label"])
+
+    def _hit_legend_handle(self, screen_pos: QPointF) -> int:
+        """The corner handle of the selected legend under `screen_pos` (0 top
+        left, clockwise), or -1."""
+        rect = self._legend_rects.get(self._legend_selected)
+        if rect is None or not self._show_objects:
+            return -1
+        for i, c in enumerate(self._legend_corners(rect)):
+            if abs(c.x() - screen_pos.x()) <= _HIT_R and abs(c.y() - screen_pos.y()) <= _HIT_R:
+                return i
+        return -1
+
+    def _select_legend(self, key: Optional[str]) -> None:
+        """Show legend `key` as selected (None for none). A legend and
+        objects are not selected together, so Delete and the arrow keys
+        never act on objects the user is not looking at."""
+        if key is not None and self._selection:
+            self._selection.clear()
+            self.selection_changed.emit([])
+        if key != self._legend_selected:
+            self._legend_selected = key
+            self.update()
+
+    def _hit_legend(self, screen_pos: QPointF) -> Optional[str]:
+        """The key of the legend under `screen_pos`, or None."""
+        if not self._show_objects:
+            return None
+        # The risk legend is drawn last, so it is on top.
+        for key in reversed(legend.LEGEND_KEYS):
+            rect = self._legend_rects.get(key)
+            if rect is not None and rect.contains(screen_pos):
+                return key
+        return None
 
     def _preview_screen_pt(self) -> Optional[QPointF]:
         if self._mouse_img is None or not self._temp:
@@ -2232,6 +2454,8 @@ class ImageViewer(QWidget):
         self._vtx_drag_vtx    = -1
         self._sel_drag_active = False
         self._sel_press_obj   = -1
+        self._legend_selected = None
+        self._legend_drag     = None
         self._zoom_rect_start = None
         self._box_sel_start   = None
         self._box_sel_base    = set()
@@ -2264,6 +2488,14 @@ class ImageViewer(QWidget):
                 return
 
             if self.current_tool in (Tool.PAN, Tool.SELECT):
+                corner = self._hit_legend_handle(pos)
+                key = self._legend_selected if corner >= 0 else self._hit_legend(pos)
+                self._select_legend(key)
+                if key is not None:
+                    self._legend_drag = (key, corner, pos, QRectF(self._legend_rects[key]),
+                                         self._legend_font_px(self.legends[key]),
+                                         self._snapshot(), False)
+                    return
                 # Vertex drag on selected object?
                 vtx_obj, vtx_idx = self._hit_selected_vertex(pos)
                 if vtx_obj >= 0:
@@ -2313,6 +2545,40 @@ class ImageViewer(QWidget):
                 self._pan_start_pan.x() - delta.x() / self._zoom,
                 self._pan_start_pan.y() - delta.y() / self._zoom,
             )
+            self.update()
+            return
+
+        if self._legend_drag is not None:
+            key, corner, start, box, px0, snap_, moved = self._legend_drag
+            if not moved and (pos - start).manhattanLength() <= _DRAG_THRESH:
+                return
+            self._legend_drag = (key, corner, start, box, px0, snap_, True)
+            area = self._legend_area()
+            settings = self.legends[key]
+            if corner < 0:
+                new = box.topLeft() + (pos - start)
+                w, h = box.width(), box.height()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            else:
+                # Everything in the legend is in proportion to its text, so
+                # it is resized by scaling the text, about the opposite
+                # corner; the box keeps its shape, following the pointer's
+                # larger stretch. Distances count away from that corner, so
+                # dragging past it shrinks the legend to its smallest.
+                anchor = self._legend_corners(box)[(corner + 2) % 4]
+                sx = -1.0 if corner in (0, 3) else 1.0
+                sy = -1.0 if corner in (0, 1) else 1.0
+                k = max((pos.x() - anchor.x()) * sx / box.width(),
+                        (pos.y() - anchor.y()) * sy / box.height())
+                px = round(min(legend.MAX_FONT_PX, max(legend.MIN_FONT_PX, px0 * k)), 1)
+                k = px / px0
+                w, h = box.width() * k, box.height() * k
+                new = QPointF(anchor.x() - w if corner in (0, 3) else anchor.x(),
+                              anchor.y() - h if corner in (0, 1) else anchor.y())
+                settings.font_px = px
+            new -= area.topLeft()
+            settings.pos = legend.position((new.x(), new.y()), (w, h),
+                                           (area.width(), area.height()))
             self.update()
             return
 
@@ -2399,6 +2665,15 @@ class ImageViewer(QWidget):
             self._update_cursor_for_pos(QPointF(event.position()))
             return
 
+        if self._legend_drag is not None and btn == Qt.MouseButton.LeftButton:
+            *_, snap_, moved = self._legend_drag
+            self._legend_drag = None
+            if moved:
+                self._record_undo(snap_)
+                self.objects_changed.emit()
+            self._update_cursor_for_pos(QPointF(event.position()))
+            return
+
         if self._vtx_drag_active and btn == Qt.MouseButton.LeftButton:
             self._record_undo(self._vtx_drag_snap)
             self._recalculate_object(self.objects[self._vtx_drag_obj])
@@ -2439,9 +2714,10 @@ class ImageViewer(QWidget):
         tool = self.current_tool
         if tool in (Tool.PAN, Tool.SELECT) and self._show_objects:
             pos = QPointF(event.position())
-            # Double-click the on-canvas legend to edit its title.
-            if self._legend_rect is not None and self._legend_rect.contains(pos):
-                self.edit_legend_title()
+            # Double-click a legend to show its settings.
+            key = self._hit_legend(pos)
+            if key is not None:
+                self.legend_requested.emit(key)
                 return
             # Double-click a text box to edit its text in place, anything
             # else to show its properties.
@@ -2462,8 +2738,8 @@ class ImageViewer(QWidget):
             self._finish_polygon()
         elif tool == Tool.ADD_POLYLINE and len(self._temp) >= 2:
             self._finish_polyline()
-        elif tool == Tool.ADD_POLYLINE_CONTOUR and len(self._temp) >= 2:
-            self._finish_polyline_contour()
+        elif tool in _POLYLINE_CONTOUR_TOOLS and len(self._temp) >= 2:
+            self._finish_polyline_contour(_POLYLINE_CONTOUR_TOOLS[tool])
 
     def wheelEvent(self, event):
         if self._active is None:
@@ -2488,6 +2764,8 @@ class ImageViewer(QWidget):
         if key == Qt.Key.Key_Escape:
             if self._vtx_drag_active:
                 self._cancel_vtx_drag()
+            elif self._legend_selected is not None:
+                self._select_legend(None)
             elif self._box_sel_start is not None:
                 self._box_sel_start = None
                 self._box_sel_base = set()
@@ -2559,11 +2837,14 @@ class ImageViewer(QWidget):
 
     def set_selection(self, indices: list):
         self._selection = set(indices)
+        if self._selection:
+            self._legend_selected = None
         self.update()
 
     def select_all(self):
         """Select every object drawn; hidden ones are left out."""
         self._selection = {i for i, o in enumerate(self.objects) if not o.hidden}
+        self._legend_selected = None
         self.selection_changed.emit(sorted(self._selection))
         self.update()
 
@@ -2734,7 +3015,7 @@ class ImageViewer(QWidget):
 
         img_pt = Point(img_pos.x(), img_pos.y())
 
-        if (tool in (Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR)
+        if (tool in _CONTOUR_TOOLS
                 and not self._temp and self._contours_blocked()):
             return
 
@@ -2772,8 +3053,8 @@ class ImageViewer(QWidget):
             self.objects_changed.emit()
             self.update()
 
-        elif tool == Tool.ADD_POINT_CONTOUR:
-            self._finish_point_contour(img_pt)
+        elif tool in _POINT_CONTOUR_TOOLS:
+            self._finish_point_contour(_POINT_CONTOUR_TOOLS[tool], img_pt)
 
         elif tool == Tool.ADD_LINE:
             self._temp.append(img_pt)
@@ -2813,7 +3094,7 @@ class ImageViewer(QWidget):
                 (self._finish_arc if tool == Tool.ADD_ARC else self._finish_callout)()
             self.update()
 
-        elif tool in (Tool.ADD_POLYGON, Tool.ADD_POLYLINE, Tool.ADD_POLYLINE_CONTOUR):
+        elif tool in (Tool.ADD_POLYGON, Tool.ADD_POLYLINE) or tool in _POLYLINE_CONTOUR_TOOLS:
             self._temp.append(img_pt)
             self.update()
 
@@ -2831,8 +3112,8 @@ class ImageViewer(QWidget):
         if tool == Tool.ADD_POLYLINE and len(self._temp) >= 2:
             self._finish_polyline()
             return
-        if tool == Tool.ADD_POLYLINE_CONTOUR and len(self._temp) >= 2:
-            self._finish_polyline_contour()
+        if tool in _POLYLINE_CONTOUR_TOOLS and len(self._temp) >= 2:
+            self._finish_polyline_contour(_POLYLINE_CONTOUR_TOOLS[tool])
             return
         if self._temp:
             self._temp.pop()
@@ -2933,10 +3214,10 @@ class ImageViewer(QWidget):
             min_verts = 3 if obj.kind == "polygon" else 2
             # Only a vertex list can lose a point; a box's corners or a
             # callout's leader cannot.
-            if obj.kind in ("polygon", "polyline", "polyline_contour") \
+            if obj.kind in ("polygon", "polyline", *POLYLINE_CONTOUR_KINDS) \
                     and len(obj.points) > min_verts:
                 menu = QMenu(self)
-                menu.addAction("Delete Vertex", lambda: self._delete_vertex(vtx_obj, vtx_idx))
+                menu.addAction(icons.action_icon("delete-vertex"), "Delete Vertex", lambda: self._delete_vertex(vtx_obj, vtx_idx))
                 menu.exec(self.mapToGlobal(screen_pos.toPoint()))
             return
 
@@ -2944,7 +3225,7 @@ class ImageViewer(QWidget):
         edge_obj, edge_idx, insert_pt = self._hit_selected_edge(screen_pos)
         if edge_obj >= 0:
             menu = QMenu(self)
-            menu.addAction("Insert Vertex Here",
+            menu.addAction(icons.action_icon("insert-vertex"), "Insert Vertex Here",
                            lambda: self._insert_vertex(edge_obj, edge_idx, insert_pt))
             menu.exec(self.mapToGlobal(screen_pos.toPoint()))
             return
@@ -2960,14 +3241,14 @@ class ImageViewer(QWidget):
         sel  = sorted(self._selection)
 
         if len(sel) == 1:
-            menu.addAction("Properties", self.properties_requested.emit)
-            menu.addAction("Copy Coordinates", lambda: self._copy_coordinates(sel[0]))
+            menu.addAction(icons.action_icon("properties"), "Properties", self.properties_requested.emit)
+            menu.addAction(icons.action_icon("copy-coordinates"), "Copy Coordinates", lambda: self._copy_coordinates(sel[0]))
             menu.addSeparator()
 
-        cut_a   = menu.addAction("Cut",   self.cut_selection)
-        copy_a  = menu.addAction("Copy",  self.copy_selection)
-        paste_a = menu.addAction("Paste", lambda: self.paste(screen_pos))
-        dup_a   = menu.addAction("Duplicate", lambda: self.duplicate_selection())
+        cut_a   = menu.addAction(icons.action_icon("cut"), "Cut", self.cut_selection)
+        copy_a  = menu.addAction(icons.action_icon("copy"), "Copy", self.copy_selection)
+        paste_a = menu.addAction(icons.action_icon("paste"), "Paste", lambda: self.paste(screen_pos))
+        dup_a   = menu.addAction(icons.action_icon("duplicate"), "Duplicate", lambda: self.duplicate_selection())
         cut_a.setEnabled(bool(sel))
         copy_a.setEnabled(bool(sel))
         paste_a.setEnabled(bool(self._clipboard))
@@ -2978,13 +3259,15 @@ class ImageViewer(QWidget):
             self.add_format_actions(menu, sel)
             menu.addSeparator()
             self.add_lock_actions(menu, sel)
-            menu.addAction("Hide", lambda: self.set_hidden(sel, True))
-            menu.addAction("Delete", self.delete_requested.emit)
+            self.add_legend_actions(menu, sel)
+            menu.addAction(icons.action_icon("hide"), "Hide", lambda: self.set_hidden(sel, True))
+            menu.addAction(icons.action_icon("delete"), "Delete", self.delete_requested.emit)
 
         img_pt = self._screen_to_img(screen_pos)
         wx, wy = self.img_to_world(img_pt)
         menu.addSeparator()
         menu.addAction(
+            icons.action_icon("copy-cursor"),
             f"Copy Cursor Coordinates  ({wx:.6g}, {wy:.6g})",
             lambda: QApplication.clipboard().setText(f"{wx:.6g}\t{wy:.6g}"),
         )
@@ -3077,12 +3360,36 @@ class ImageViewer(QWidget):
         self.objects_changed.emit()
         self.update()
 
+    def set_in_legend(self, indices, on: bool) -> None:
+        """Show objects `indices` in the page's legend, or take them out, as
+        one undoable step."""
+        targets = [i for i in indices if self.objects[i].kind in legend.SWATCH
+                   and self.objects[i].in_legend != on]
+        if not targets:
+            return
+        self._push_undo()
+        for i in targets:
+            self.objects[i].in_legend = on
+        self.objects_changed.emit()
+        self.update()
+
+    def add_legend_actions(self, menu: QMenu, sel: list) -> None:
+        """Show in legend and Remove from legend entries for objects `sel`,
+        as they apply."""
+        able = [i for i in sel if self.objects[i].kind in legend.SWATCH]
+        if any(not self.objects[i].in_legend for i in able):
+            menu.addAction(icons.action_icon("legend"), "Show in legend",
+                           lambda: self.set_in_legend(able, True))
+        if any(self.objects[i].in_legend for i in able):
+            menu.addAction(icons.action_icon("legend"), "Remove from legend",
+                           lambda: self.set_in_legend(able, False))
+
     def add_lock_actions(self, menu: QMenu, sel: list) -> None:
         """Lock and Unlock entries for objects `sel`, as they apply."""
         if any(not self.objects[i].locked for i in sel):
-            menu.addAction("Lock", lambda: self.set_locked(sel, True))
+            menu.addAction(icons.action_icon("lock"), "Lock", lambda: self.set_locked(sel, True))
         if any(self.objects[i].locked for i in sel):
-            menu.addAction("Unlock", lambda: self.set_locked(sel, False))
+            menu.addAction(icons.action_icon("unlock"), "Unlock", lambda: self.set_locked(sel, False))
 
     # ------------------------------------------------------------------
     # Format painter
@@ -3117,9 +3424,9 @@ class ImageViewer(QWidget):
 
     def add_format_actions(self, menu: QMenu, sel: list) -> None:
         """Copy format and Paste format entries for objects `sel`."""
-        menu.addAction("Copy format", lambda: self.copy_format(sel[0])).setEnabled(
+        menu.addAction(icons.action_icon("copy-format"), "Copy format", lambda: self.copy_format(sel[0])).setEnabled(
             len(sel) == 1 and not self.objects[sel[0]].is_contour)
-        menu.addAction("Paste format", lambda: self.paste_format(sel)).setEnabled(
+        menu.addAction(icons.action_icon("paste-format"), "Paste format", lambda: self.paste_format(sel)).setEnabled(
             self._format_source is not None)
 
     # ------------------------------------------------------------------
@@ -3216,7 +3523,7 @@ class ImageViewer(QWidget):
         img = self._screen_to_img(sp)
         px, py = img.x(), img.y()
 
-        if obj.kind in ("point", "point_contour"):
+        if obj.kind in ("point", *POINT_CONTOUR_KINDS):
             spt = self._img_to_screen(QPointF(*obj.points[0]))
             return math.hypot(spt.x() - sp.x(), spt.y() - sp.y()) <= _HIT_R
 
@@ -3267,7 +3574,7 @@ class ImageViewer(QWidget):
                 if _dist_pt_to_seg(sp.x(), sp.y(), sa.x(), sa.y(), sb.x(), sb.y()) <= tol:
                     return True
 
-        if obj.kind in ("polyline", "polyline_contour") and len(obj.points) >= 2:
+        if obj.kind in ("polyline", *POLYLINE_CONTOUR_KINDS) and len(obj.points) >= 2:
             n = len(obj.points)
             for j in range(n - 1):
                 sa = self._img_to_screen(QPointF(*obj.points[j]))
@@ -3300,7 +3607,7 @@ class ImageViewer(QWidget):
             return -1, -1
         for i in self._selection:
             obj = self.objects[i]
-            if obj.kind in ("point", "point_contour") or obj.hidden or obj.locked:
+            if obj.kind in ("point", *POINT_CONTOUR_KINDS) or obj.hidden or obj.locked:
                 continue
             for vi, (vx, vy) in enumerate(obj.points):
                 sp = self._img_to_screen(QPointF(vx, vy))
@@ -3312,7 +3619,7 @@ class ImageViewer(QWidget):
         """Return (obj_idx, edge_start_idx, img_insert_pt) for first edge hit among selected polygon/polyline objects."""
         for i in self._selection:
             obj = self.objects[i]
-            if (obj.kind not in ("polygon", "polyline", "polyline_contour") or obj.hidden
+            if (obj.kind not in ("polygon", "polyline", *POLYLINE_CONTOUR_KINDS) or obj.hidden
                     or obj.locked):
                 continue
             n = len(obj.points)
@@ -3515,7 +3822,8 @@ class ImageViewer(QWidget):
         prefix = {
             "point": "P", "distance": "L", "angle": "A",
             "polygon": "Poly", "polyline": "PL", "ellipse": "E", "textbox": "Text",
-            "polyline_contour": "PLC", "point_contour": "PtC", "arrow": "Arrow",
+            "polyline_contour": "PLC", "point_contour": "PtC",
+            "polyline_risk_contour": "PLRC", "point_risk_contour": "PtRC", "arrow": "Arrow",
             "rectangle": "Rect", "arc": "Arc", "callout": "Callout", "image": "Image",
         }.get(kind, kind.capitalize())
         count = sum(1 for o in self.objects if o.kind == kind) + 1
@@ -3557,19 +3865,34 @@ class ImageViewer(QWidget):
         self.update()
 
     def _ask_contour_levels(self, kind: str):
-        """Open the levels dialog for a freshly-placed contour. Returns
-        (name, levels) or None if cancelled."""
-        kind_label = "Polyline Contour" if kind == "polyline_contour" else "Point Contour"
-        dlg = ContourLevelsDialog(
-            kind_label, self.scale_info.unit, self._default_object_name(kind),
-            None, self,
-        )
+        """Open the levels dialog (the criteria dialog, for a risk contour)
+        for a freshly-placed contour, whose points are in self._temp.
+        Returns (name, levels, other DiagramObject fields) or None if
+        cancelled."""
+        kind_label = {
+            "polyline_contour": "Polyline Contour", "point_contour": "Point Contour",
+            "polyline_risk_contour": "Polyline Risk Contour",
+            "point_risk_contour": "Point Risk Contour",
+        }[kind]
+        if kind in risk.RISK_KINDS:
+            length = None
+            if kind == "polyline_risk_contour":
+                length = risk.line_length([(p.x, p.y) for p in self._temp])                     * self.scale_info.scale_factor
+            dlg = RiskLevelsDialog(
+                kind_label, self.scale_info.unit, self._default_object_name(kind),
+                length, self)
+        else:
+            dlg = ContourLevelsDialog(
+                kind_label, self.scale_info.unit, self._default_object_name(kind),
+                None, self,
+            )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             self._temp.clear()
             self.update()
             return None
         name, levels = dlg.values()
-        return name, levels
+        fields = {"spread": dlg.spread()} if kind == "polyline_risk_contour" else {}
+        return name, levels, fields
 
     def _temp_points(self) -> list:
         return [[p.x, p.y] for p in self._temp]
@@ -3687,7 +4010,7 @@ class ImageViewer(QWidget):
         corner = [p0.x + math.copysign(w, dx or 1), p0.y + math.copysign(h, dy or 1)]
         self._add_object(DiagramObject(
             kind="image", name=self._default_object_name("image"),
-            points=[[p0.x, p0.y], corner],
+            points=[[p0.x, p0.y], corner], border=False,
             image=base64.b64encode(data).decode("ascii")))
 
     def _contours_blocked(self) -> bool:
@@ -3702,15 +4025,15 @@ class ImageViewer(QWidget):
             "Set the scale first with Scale – distance (S) or Scale – coordinates (C).")
         return True
 
-    def _finish_polyline_contour(self):
+    def _finish_polyline_contour(self, kind: str):
         pts = [[p.x, p.y] for p in self._temp]
-        result = self._ask_contour_levels("polyline_contour")
+        result = self._ask_contour_levels(kind)
         if result is None:
             return
-        name, levels = result
+        name, levels, fields = result
         obj = DiagramObject(
-            kind="polyline_contour", name=name, points=pts,
-            unit=self.scale_info.unit, levels=levels,
+            kind=kind, name=name, points=pts,
+            unit=self.scale_info.unit, levels=levels, **fields,
         )
         self._push_undo()
         self.objects.append(obj)
@@ -3719,14 +4042,14 @@ class ImageViewer(QWidget):
         self._temp.clear()
         self.update()
 
-    def _finish_point_contour(self, img_pt: Point):
-        result = self._ask_contour_levels("point_contour")
+    def _finish_point_contour(self, kind: str, img_pt: Point):
+        result = self._ask_contour_levels(kind)
         if result is None:
             return
-        name, levels = result
+        name, levels, fields = result
         obj = DiagramObject(
-            kind="point_contour", name=name, points=[[img_pt.x, img_pt.y]],
-            unit=self.scale_info.unit, levels=levels,
+            kind=kind, name=name, points=[[img_pt.x, img_pt.y]],
+            unit=self.scale_info.unit, levels=levels, **fields,
         )
         self._push_undo()
         self.objects.append(obj)
@@ -3749,7 +4072,7 @@ class ImageViewer(QWidget):
                              self.scale_info.real_distance,
                              self.scale_info.unit),
             "objects":      [deepcopy(o.to_dict()) for o in self.objects],
-            "legend_title": self.legend_title,
+            "legends":      legend.legends_to_dict(self.legends),
         }
 
     def _record_undo(self, snap: dict):
@@ -3770,7 +4093,8 @@ class ImageViewer(QWidget):
         self.check_point   = snap.get("check_point", {})
         self.scale_info    = ScaleInfo(*snap["scale_info"])
         self.objects       = [DiagramObject.from_dict(d) for d in snap["objects"]]
-        self.legend_title  = snap.get("legend_title", "Legend")
+        if self._page is not None:
+            self._page.legends = legend.legends_from_dict(snap.get("legends"))
         self._unify_contour_styles(first=self.objects)
         self._temp.clear()
         self._selection.clear()
@@ -3806,19 +4130,23 @@ class ImageViewer(QWidget):
         si = ps.scale_info
         if si.unit != "px" or si.pixel_distance != 1.0 or si.real_distance != 1.0:
             return True
-        if ps.legend_title != "Legend" or not ps.legend_visible:
+        if ps.legends != legend.default_legends() or not ps.legend_visible:
             return True
         return False
 
     @classmethod
     def _pages_dict(cls, tab: DocumentTab) -> dict:
-        """Every page of `tab` that holds state, for telling whether it has
-        changed since it was opened or saved."""
-        return {
+        """Every page of `tab` that holds state, and the document's risk line
+        width, for telling whether it has changed since it was opened or
+        saved."""
+        out = {
             str(idx): cls._page_state_to_dict(ps)
             for idx, ps in sorted(tab.pages.items())
             if cls._page_state_has_data(ps)
         }
+        out["risk_line_width"] = tab.risk_line_width
+        out["risk_ramp"] = list(tab.risk_ramp)
+        return out
 
     @classmethod
     def _tab_modified(cls, tab: DocumentTab) -> bool:
@@ -3851,7 +4179,7 @@ class ImageViewer(QWidget):
             "rotation_deg":   ps.rotation_deg,
             "check_point":    ps.check_point,
             "objects":        [o.to_dict() for o in ps.objects],
-            "legend_title":   ps.legend_title,
+            "legends":        legend.legends_to_dict(ps.legends),
             "legend_visible": ps.legend_visible,
         }
 
@@ -3864,8 +4192,9 @@ class ImageViewer(QWidget):
             return []
         return [
             PageMarkup(idx, list(ps.objects), ps.scale_info, ps.origin,
-                       tuple(ps.origin_world), ps.legend_title, ps.legend_visible,
-                       ps.rotation_deg, ps.check_point)
+                       tuple(ps.origin_world), deepcopy(ps.legends), ps.legend_visible,
+                       ps.rotation_deg, ps.check_point, tab.risk_line_width,
+                       tab.risk_ramp)
             for idx, ps in sorted(tab.pages.items())
             if self._page_state_has_data(ps)
         ]
@@ -3907,4 +4236,5 @@ class ImageViewer(QWidget):
             legend_ink=T.INK,
             legend_bg=T.CANVAS,
             legend_border=T.ink_hex(T.SURFACE_BORDER_STRONG),
+            risk_ramp=T.RISK_RAMP,
         )

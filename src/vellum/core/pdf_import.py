@@ -31,14 +31,20 @@ from typing import Dict, List, Optional, Tuple
 
 import fitz
 
-from .models import DiagramObject, MARKUP_NAMES, Point, ScaleInfo
+from .legend import LegendSettings, default_legends, legends_from_dict
+from .models import DiagramObject, MARKUP_NAMES, POINT_CONTOUR_KINDS, Point, ScaleInfo
 
 PRIVATE_KEY = "Vellum"
+
+_HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
 
 # Version of the private data under PRIVATE_KEY. 2 added page rotation and
 # check point, ISO 8601 timestamps and one style per contour reference;
 # version 1 data reads as version 2 with no rotation and no check point.
-FORMAT_VERSION = 2
+# 3 added risk contours spread along their line ("spread") and image
+# borders; version 2 data reads as version 3 with nothing spread and no
+# image border (a version 2 image held border = True but drew none).
+FORMAT_VERSION = 3
 
 
 class NewerFormatError(ValueError):
@@ -65,7 +71,8 @@ _KNOWN_INTENTS = {
 _DEFAULT_SUBJECTS = set(MARKUP_NAMES.values()) | {
     "Point", "Length Measurement", "Angle Measurement", "Area Measurement",
     "Polylength Measurement", "Perimeter Measurement", "Text Box", "Typewriter",
-    "Contour Source", "Callout", "Square", "Circle", "Text", "FreeText",
+    "Contour Source", "Risk Contour Source", "Callout", "Square", "Circle", "Text",
+    "FreeText",
 }
 
 # Keys whose values make up a markup's signature (see `signature`).
@@ -80,10 +87,16 @@ class PageImport:
     scale: Optional[ScaleInfo] = None
     origin: Optional[Point] = None
     origin_world: Tuple[float, float] = (0.0, 0.0)
-    legend_title: str = "Legend"
+    legends: Dict[str, LegendSettings] = field(default_factory=default_legends)
     legend_visible: bool = True
     rotation_deg: float = 0.0
     check_point: dict = field(default_factory=dict)
+    # The risk contour line width the page was saved with, image px; None
+    # if it holds none (saved before it existed, or not by Vellum).
+    risk_line_width: Optional[float] = None
+    # Its risk contour decade colours, or None if it holds none or they are
+    # not all #rrggbb colours.
+    risk_ramp: Optional[List[str]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +475,8 @@ def _foreign(doc: fitz.Document, annot: fitz.Annot, kind: str, c: PageCoords
     if kind in ("distance", "polyline", "polygon", "ellipse"):
         obj.measured = bool(intent and intent.endswith("Dimension")) \
             or _value(doc, xref, "Measure")[0] != "null"
+        # A plain markup from another editor keeps its unlabelled look.
+        obj.show_label = obj.measured
     if not obj.is_measurement and kind not in ("textbox", "callout"):
         obj.comment = _string(doc, xref, "Contents")
 
@@ -496,7 +511,9 @@ def _foreign(doc: fitz.Document, annot: fitz.Annot, kind: str, c: PageCoords
             ikind, ival = _value(doc, xref, "Image")
             if ikind == "xref":
                 obj.image = _image_b64(doc, int(ival.split()[0]))
-            obj.line_width = 0.0
+            obj.border = width_pt > 0
+            if not obj.border:
+                obj.line_width = 0.0
     elif kind in ("textbox", "callout"):
         st = _text_style(doc, xref)
         inner = _inner_rect(doc, xref, width_pt / 2)
@@ -531,6 +548,8 @@ def _restore(doc: fitz.Document, annot: fitz.Annot, data: dict, c: PageCoords,
     """A Vellum object from its stored definition, updated from the standard
     keys if the markup was edited elsewhere since Vellum wrote it."""
     obj = DiagramObject.from_dict(data["object"])
+    if obj.kind == "image" and data.get("version", 1) < 3:
+        obj.border = False
     # The PDF flag decides, so a markup shown or hidden in another editor
     # since Vellum wrote it comes back that way.
     obj.hidden = bool(annot.flags & fitz.PDF_ANNOT_IS_HIDDEN)
@@ -548,7 +567,7 @@ def _restore(doc: fitz.Document, annot: fitz.Annot, data: dict, c: PageCoords,
     edited = _foreign(doc, annot, classify_standard(doc, annot) or obj.kind, c)
     if edited is None:
         return obj
-    if obj.kind in ("point", "point_contour"):
+    if obj.kind in ("point", *POINT_CONTOUR_KINDS):
         (x0, y0), (x1, y1) = edited.points[:2]
         obj.points = [[(x0 + x1) / 2, (y0 + y1) / 2]]
     elif obj.kind == "callout" and len(edited.points) == 4:
@@ -562,6 +581,8 @@ def _restore(doc: fitz.Document, annot: fitz.Annot, data: dict, c: PageCoords,
         obj.line_width = edited.line_width
         obj.line_style = edited.line_style
         obj.opacity = edited.opacity
+        if obj.kind == "image":
+            obj.border = edited.border
     obj.measures = {}            # recomputed from the new geometry
     return obj
 
@@ -724,8 +745,17 @@ def import_markups(doc: fitz.Document, dpi: float) -> Dict[int, PageImport]:
                         "image": [float(cp["image"][0]) * scale_px, float(cp["image"][1]) * scale_px],
                         "world": [float(cp["world"][0]), float(cp["world"][1])],
                     }
-                out.legend_title = page_data.get("legend_title", "Legend")
+                # Before the legends were split, a page kept only its title.
+                out.legends = {
+                    key: settings.scaled(scale_px) for key, settings in legends_from_dict(
+                        page_data.get("legends"), page_data.get("legend_title", "Legend")).items()}
                 out.legend_visible = bool(page_data.get("legend_visible", True))
+                if "risk_line_width" in page_data:
+                    out.risk_line_width = float(page_data["risk_line_width"]) * scale_px
+                ramp = page_data.get("risk_ramp")
+                if (isinstance(ramp, list) and ramp
+                        and all(isinstance(c, str) and _HEX_COLOR.fullmatch(c) for c in ramp)):
+                    out.risk_ramp = list(ramp)
             except (KeyError, TypeError, ValueError):
                 page_data = None
         if page_data is None:

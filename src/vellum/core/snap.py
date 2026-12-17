@@ -24,7 +24,7 @@ import fitz
 # shapely is imported where it is used: it pulls in NumPy, which would slow
 # the program's start for a feature that may never be switched on.
 
-from .models import DiagramObject, callout_leader
+from .models import POINT_CONTOUR_KINDS, POLYLINE_CONTOUR_KINDS, DiagramObject, callout_leader
 from .pdf_export import arc_points
 
 XY = Tuple[float, float]
@@ -224,9 +224,9 @@ def markup_index(objects: Sequence[DiagramObject], exclude: int = -1) -> SnapInd
             continue
         pts = [(float(x), float(y)) for x, y in obj.points]
         kind = obj.kind
-        if kind in ("point", "point_contour"):
+        if kind in ("point", *POINT_CONTOUR_KINDS):
             index.points.append((*pts[0], "vertex"))
-        elif kind in ("distance", "arrow", "angle", "polyline", "polyline_contour"):
+        elif kind in ("distance", "arrow", "angle", "polyline", *POLYLINE_CONTOUR_KINDS):
             index.add_path(pts)
         elif kind == "polygon":
             index.add_path(pts, closed=True)

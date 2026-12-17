@@ -221,3 +221,20 @@ def test_new_objects_have_iso_timestamps():
     from datetime import datetime
     stamp = DiagramObject(kind="point").timestamp
     assert datetime.fromisoformat(stamp).date() == datetime.now().date()
+
+
+def test_label_shows_name_and_measurement_independently():
+    obj = DiagramObject(kind="polyline", name="Route", unit="m", measures={"length": 12.5})
+    assert obj.label_lines("Polyline") == ["Route: 12.5 m"]
+    obj.show_label = False
+    assert obj.label_lines("Polyline") == ["12.5 m"]
+    obj.measured = False
+    assert obj.label_lines("Polyline") == []
+    obj.show_label = True
+    assert obj.label_lines("Polyline") == ["Route"]
+
+
+def test_plain_markup_saved_before_show_label_stays_unlabelled():
+    data = DiagramObject(kind="polyline", name="Route", measured=False).to_dict()
+    del data["show_label"]
+    assert DiagramObject.from_dict(data).show_label is False

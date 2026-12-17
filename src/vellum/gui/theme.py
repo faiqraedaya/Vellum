@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import sys
 import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -96,11 +97,11 @@ class _Tokens:
     FONT_FAMILY: str = "Inter"
 
     # Sizes in px - Qt scales with DPI
-    FONT_TITLE: int = 22
-    FONT_HEADING: int = 16
-    FONT_BODY: int = 14
-    FONT_LABEL: int = 13
-    FONT_CAPTION: int = 12
+    FONT_TITLE: int = 21
+    FONT_HEADING: int = 15
+    FONT_BODY: int = 13
+    FONT_LABEL: int = 12
+    FONT_CAPTION: int = 11
 
     WEIGHT_REGULAR: int = 400
     WEIGHT_MEDIUM: int = 500
@@ -190,6 +191,13 @@ class _Tokens:
     # most severe.
     CONTOUR_RAMP: tuple = ("#7F1D1D", "#B91C1C", "#DC2626", "#C2410C",
                            "#B45309", "#A16207")
+    # Summed risk contours, one colour per decade: 1E-02/yr and above first,
+    # then each decade down to 1E-09/yr and below (core.risk.decade_color).
+    # Fixed per decade, so a decade keeps its colour on every page. Hues
+    # rather than one ramp: up to eight decades share a drawing, and
+    # neighbouring decades must stay apart.
+    RISK_RAMP: tuple = ("#7F1D1D", "#DC2626", "#EA580C", "#CA8A04",
+                        "#16A34A", "#0891B2", "#2563EB", "#7C3AED")
 
     # -- Helpers ------------------------------------------------------------
     def ink(self, alpha: float) -> str:
@@ -365,6 +373,10 @@ def _arrow_assets() -> dict:
     so they are drawn from the one icon family instead of being invented here.
     QSS can only reference an image by URL, hence the temporary files; they are
     generated from the ink ladder, never shipped as coloured assets.
+
+    Each file is named after a checksum of its pixels, so a file already on
+    disk is the current glyph and is not written again: encoding and writing
+    the PNGs was a noticeable part of every launch.
     """
     from . import icons          # imported here: icons imports this module
 
@@ -380,9 +392,10 @@ def _arrow_assets() -> dict:
     for direction, glyph in (("down", "chevron-down"), ("up", "chevron-up")):
         for suffix, alpha in rungs.items():
             key = f"{direction}{suffix}"
-            path = directory / f"arrow_{key}.png"
             image = icons.pixmap(glyph, Tokens.ink_hex(alpha), size=ARROW_SIZE)
-            if not image.save(str(path), "PNG"):
+            checksum = zlib.crc32(image.toImage().constBits())
+            path = directory / f"arrow_{key}_{checksum:08x}.png"
+            if not path.is_file() and not image.save(str(path), "PNG"):
                 logger.warning("Could not write the arrow glyph: %s", path)
                 return {}
             assets[key] = path.as_posix()
@@ -916,6 +929,15 @@ QMenu::item:selected {{
 }}
 QMenu::item:disabled {{
     color: {T.ink(T.INK_DISABLED)};
+}}
+/* The icon column has a fixed width and the icon is centred in what the
+   padding leaves, so 12px moves it 6px: 8px in from the row's edge. */
+QMenu::icon {{
+    padding-left: 12px;
+}}
+/* Keeps a toggle's tick in line with the icons above and below it. */
+QMenu::indicator {{
+    left: 4px;
 }}
 QMenu::separator {{
     height: 1px;

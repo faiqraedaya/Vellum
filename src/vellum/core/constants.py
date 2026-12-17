@@ -22,6 +22,8 @@ class Tool(Enum):
     ADD_IMAGE            = "add_image"
     ADD_POLYLINE_CONTOUR = "add_polyline_contour"
     ADD_POINT_CONTOUR    = "add_point_contour"
+    ADD_POLYLINE_RISK_CONTOUR = "add_polyline_risk_contour"
+    ADD_POINT_RISK_CONTOUR    = "add_point_risk_contour"
 
 
 TOOL_LABELS = {
@@ -45,6 +47,8 @@ TOOL_LABELS = {
     Tool.ADD_IMAGE:          "Add image",
     Tool.ADD_POLYLINE_CONTOUR: "Add polyline contour",
     Tool.ADD_POINT_CONTOUR:    "Add point contour",
+    Tool.ADD_POLYLINE_RISK_CONTOUR: "Add polyline risk contour",
+    Tool.ADD_POINT_RISK_CONTOUR:    "Add point risk contour",
 }
 
 TOOL_SHORTCUTS = {
@@ -68,6 +72,8 @@ TOOL_SHORTCUTS = {
     Tool.ADD_IMAGE:          "I",
     Tool.ADD_POLYLINE_CONTOUR: "K",
     Tool.ADD_POINT_CONTOUR:    "P",
+    Tool.ADD_POLYLINE_RISK_CONTOUR: "Shift+K",
+    Tool.ADD_POINT_RISK_CONTOUR:    "Shift+P",
 }
 
 # The tools by purpose: the Tools menu's submenus, and the toolbar's
@@ -79,7 +85,8 @@ TOOL_GROUPS = (
                  Tool.ADD_POLYLINE, Tool.ADD_ELLIPSE)),
     ("Markup", (Tool.ADD_TEXTBOX, Tool.ADD_CALLOUT, Tool.ADD_ARROW, Tool.ADD_RECTANGLE,
                 Tool.ADD_ARC, Tool.ADD_IMAGE)),
-    ("Contour", (Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR)),
+    ("Contour", (Tool.ADD_POINT_CONTOUR, Tool.ADD_POLYLINE_CONTOUR,
+                 Tool.ADD_POINT_RISK_CONTOUR, Tool.ADD_POLYLINE_RISK_CONTOUR)),
 )
 
 TOOL_HELP = {
@@ -103,6 +110,8 @@ TOOL_HELP = {
     Tool.ADD_IMAGE:          "Add image — click 2 corners of the box · then choose the image",
     Tool.ADD_POLYLINE_CONTOUR: "Add polyline contour — click vertices · double-click to finish · then define contour levels",
     Tool.ADD_POINT_CONTOUR:    "Add point contour — click a point · then define contour levels",
+    Tool.ADD_POLYLINE_RISK_CONTOUR: "Add polyline risk contour — click vertices · double-click to finish · then enter risk at each distance",
+    Tool.ADD_POINT_RISK_CONTOUR:    "Add point risk contour — click a point · then enter risk at each distance",
 }
 
 # Mouse and keyboard gestures on the canvas that have no menu entry, for the

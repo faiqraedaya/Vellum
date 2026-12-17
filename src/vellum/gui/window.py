@@ -1,9 +1,10 @@
+from __future__ import annotations
+
 import os
-import subprocess
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import fitz  # PyMuPDF
 from PySide6.QtCore import Qt, QPointF, QSettings, QSize, QTimer, Slot
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
@@ -11,25 +12,20 @@ from PySide6.QtWidgets import (
     QProgressBar, QSizePolicy, QStackedWidget, QToolBar, QWidget,
 )
 
-from ..core import data_export, page_labels, pages
+from ..core import legend
 from ..core.constants import Tool, TOOL_GROUPS, TOOL_HELP, TOOL_LABELS, TOOL_SHORTCUTS
 from . import icons
 from . import layout as ly
-from .commands import CommandsDialog
-from .dialogs import ExportDialog, GridSpacingDialog
 from .home import HomePage
-from .new_page import NewPageDialog
-from ..core.fonts import FontResolver
-from ..core.models import DiagramObject, Point, ScaleInfo
-from ..core.pdf_export import export_pdf, export_pdf_bytes
-from ..core.snap import MM_PER_INCH
-from .document_panel import DocumentPanel
-from .pages_panel import PagesPanel
-from .panel import ObjectsPanel, Sidebar
-from .properties import PropertiesPanel
-from .search_panel import SearchPanel
 from .theme import FONTS_DIR, Tokens as T
-from .viewer import ImageViewer
+
+# The canvas, the panels, the dialogs and PyMuPDF are imported in the methods
+# that use them rather than here. Loading them takes longer than everything
+# else before the first paint, and the home page needs none of them, so the
+# window appears first and they load just after (see _build_workspace).
+if TYPE_CHECKING:
+    from ..core.fonts import FontResolver
+    from ..core.models import DiagramObject, Point, ScaleInfo
 
 
 class MainWindow(QMainWindow):
@@ -43,14 +39,66 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Vellum")
         self.resize(1600, 900)
 
+        # Only what the home page shows is built here: the page itself, the
+        # menu titles and the status bar. Everything else is built by
+        # _build_workspace once the window has first painted, so the window
+        # is on screen without waiting for it. Input that arrives meanwhile
+        # is queued behind that build, so nothing can reach a missing widget.
+        self.home = HomePage()
+        self.home.new_requested.connect(self.new_document)
+        self.home.open_requested.connect(self.open_file)
+        self.home.help_requested.connect(self.show_commands)
+        self._stack = QStackedWidget()
+        self._stack.addWidget(self.home)
+        self._workspace = None
+
+        central = QWidget()
+        central.setObjectName("centralWidget")
+        central_layout = ly.hbox(central, margin=0)
+        central_layout.addWidget(self._stack)
+        self.setCentralWidget(central)
+
+        # Titles now, items in _build_menus: adding the bar later would push
+        # the page down under the user's eyes.
+        mb = self.menuBar()
+        self._menus = [mb.addMenu(title)
+                       for title in ("&File", "&Edit", "&View", "&Tools", "&Help")]
+        self._build_status_bar()
+
+        self._page_clipboard: bytes = b""
+        self._commands_dialog = None
+        self._untitled_count = 0
+        self._last_open_dir = ""
+        self._workspace_queued = False
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._workspace_queued:
+            self._workspace_queued = True
+            # Queued from inside the first paint, so it runs after that paint
+            # has reached the screen.
+            QTimer.singleShot(0, self._build_workspace)
+
+    def _build_workspace(self):
+        """Build the canvas, panels, menu items and toolbar, then offer the
+        last file. Runs once, just after the window first paints."""
+        from .document_panel import DocumentPanel
+        from .legend_panel import LegendPanel
+        from .pages_panel import PagesPanel
+        from .panel import ObjectsPanel, Sidebar
+        from .properties import PropertiesPanel
+        from .search_panel import SearchPanel
+        from .viewer import ImageViewer
+
         self.viewer = ImageViewer()
         self.objects_panel = ObjectsPanel()
         self.pages_panel = PagesPanel(self.viewer)
         self.document_panel = DocumentPanel(self.viewer)
         self.properties_panel = PropertiesPanel(self.viewer)
         self.search_panel = SearchPanel(self.viewer)
-        # The document and its pages on the left; the selected object and
-        # text search on the right.
+        self.legend_panel = LegendPanel(self.viewer)
+        # The document and its pages on the left; the selected object, the
+        # page's legends and text search on the right.
         self.left_sidebar = Sidebar([
             ("document", "Document properties", "document", self.document_panel),
             ("pages", "Pages", "pages", self.pages_panel),
@@ -59,9 +107,9 @@ class MainWindow(QMainWindow):
         self.left_sidebar.show_page("pages")
         self.sidebar = Sidebar([
             ("properties", "Properties", "properties", self.properties_panel),
+            ("legend", "Legend", "legend", self.legend_panel),
             ("search", "Search  (Ctrl+F)", "search", self.search_panel),
         ])
-        self._page_clipboard: bytes = b""
 
         # The canvas runs flush to its pane; the sidebars carry the window
         # margins so their content is not welded to the splitter.
@@ -73,30 +121,14 @@ class MainWindow(QMainWindow):
 
         # The home page stands in for the workspace whenever no document is
         # open, so an empty window always offers a way to start.
-        self.home = HomePage()
-        self.home.new_requested.connect(self.new_document)
-        self.home.open_requested.connect(self.open_file)
-        self.home.help_requested.connect(self.show_commands)
-        self._stack = QStackedWidget()
-        self._stack.addWidget(self.home)
         self._stack.addWidget(splitter)
         self._workspace = splitter
 
-        central = QWidget()
-        central.setObjectName("centralWidget")
-        central_layout = ly.hbox(central, margin=0)
-        central_layout.addWidget(self._stack)
-        self.setCentralWidget(central)
-        self._commands_dialog = None
-        self._untitled_count = 0
-
         self._build_menus()
         self._build_toolbar()
-        self._build_status_bar()
         self._connect_signals()
 
         self._set_tool(Tool.PAN)
-        self._last_open_dir = ""
 
         settings = QSettings("Vellum", "Vellum")
         self._recent_files: list[str] = settings.value("recentFiles", [])
@@ -130,41 +162,40 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_menus(self):
-        mb = self.menuBar()
+        from .dialogs import GridSpacingDialog
+
+        file_menu, edit_menu, view_menu, tools_menu, help_menu = self._menus
 
         # File
-        file_menu = mb.addMenu("&File")
-        self._add_action(file_menu, "&New page…",     "Ctrl+N",        self.new_document)
-        self._add_action(file_menu, "&Open…",         "Ctrl+O",        self.open_file)
-        self._recent_menu = file_menu.addMenu("Open &recent")
+        self._add_action(file_menu, "new", "&New page…",     "Ctrl+N",        self.new_document)
+        self._add_action(file_menu, "open", "&Open…",         "Ctrl+O",        self.open_file)
+        self._recent_menu = file_menu.addMenu(icons.action_icon("recent"), "Open &recent")
         file_menu.addSeparator()
-        self._add_action(file_menu, "&Save",          "Ctrl+S",        self.save)
-        self._add_action(file_menu, "Save &as…",      "Ctrl+Shift+S",  self.save_as)
+        self._add_action(file_menu, "save", "&Save",          "Ctrl+S",        self.save)
+        self._add_action(file_menu, "save-as", "Save &as…",      "Ctrl+Shift+S",  self.save_as)
         file_menu.addSeparator()
-        self._add_action(file_menu, "&Export data…",  "Ctrl+E",        self.show_export)
-        self._add_action(file_menu, "Export &view as image…", "Ctrl+Shift+E", self.export_view_image)
-        self._add_action(file_menu, "Snapshot view to &clipboard", "Ctrl+Shift+C", self.snapshot_view_to_clipboard)
+        self._add_action(file_menu, "export", "&Export data…",  "Ctrl+E",        self.show_export)
+        self._add_action(file_menu, "export-image", "Export &view as image…", "Ctrl+Shift+E", self.export_view_image)
+        self._add_action(file_menu, "snapshot", "Snapshot view to &clipboard", "Ctrl+Shift+C", self.snapshot_view_to_clipboard)
         file_menu.addSeparator()
-        self._add_action(file_menu, "&Quit",          "Ctrl+Q",        self.close)
+        self._add_action(file_menu, "quit", "&Quit",          "Ctrl+Q",        self.close)
 
         # Edit
-        edit_menu = mb.addMenu("&Edit")
-        self._add_action(edit_menu, "&Undo",          "Ctrl+Z",        self.viewer.undo)
-        self._add_action(edit_menu, "&Redo",          "Ctrl+Y",        self.viewer.redo)
+        self._add_action(edit_menu, "undo", "&Undo",          "Ctrl+Z",        self.viewer.undo)
+        self._add_action(edit_menu, "redo", "&Redo",          "Ctrl+Y",        self.viewer.redo)
         edit_menu.addSeparator()
-        self._add_action(edit_menu, "Cu&t",           "Ctrl+X",        self.viewer.cut_selection)
-        self._add_action(edit_menu, "&Copy",          "Ctrl+C",        self.viewer.copy_selection)
-        self._add_action(edit_menu, "&Paste",         "Ctrl+V",        self.viewer.paste)
+        self._add_action(edit_menu, "cut", "Cu&t",           "Ctrl+X",        self.viewer.cut_selection)
+        self._add_action(edit_menu, "copy", "&Copy",          "Ctrl+C",        self.viewer.copy_selection)
+        self._add_action(edit_menu, "paste", "&Paste",         "Ctrl+V",        self.viewer.paste)
         edit_menu.addSeparator()
-        self._add_action(edit_menu, "Select &all",    "Ctrl+A",        self.viewer.select_all)
-        self._add_action(edit_menu, "&Delete selected", "Del",         self._on_delete_selected)
+        self._add_action(edit_menu, "select-all", "Select &all",    "Ctrl+A",        self.viewer.select_all)
+        self._add_action(edit_menu, "delete", "&Delete selected", "Del",         self._on_delete_selected)
         edit_menu.addSeparator()
-        self._add_action(edit_menu, "Clear &all",     None,            self._on_clear_all)
+        self._add_action(edit_menu, "clear-all", "Clear &all",     None,            self._on_clear_all)
         edit_menu.addSeparator()
-        self._add_action(edit_menu, "&Find text…",    "Ctrl+F",        self.show_search)
+        self._add_action(edit_menu, "find", "&Find text…",    "Ctrl+F",        self.show_search)
 
         # View
-        view_menu = mb.addMenu("&View")
         # The user's choice is remembered; the home page hides the toolbar
         # regardless, since none of its tools apply before a document is open.
         self._show_toolbar_act = QAction("Show &toolbar", self)
@@ -175,10 +206,10 @@ class MainWindow(QMainWindow):
         self._show_toolbar_act.toggled.connect(self._on_toolbar_toggled)
         view_menu.addAction(self._show_toolbar_act)
         view_menu.addSeparator()
-        self._add_action(view_menu, "Fit to &window", "Ctrl+0",        self.viewer.fit_to_window)
-        self._add_action(view_menu, "Zoom &in",       "Ctrl+=",
+        self._add_action(view_menu, "fit", "Fit to &window", "Ctrl+0",        self.viewer.fit_to_window)
+        self._add_action(view_menu, "zoom-in", "Zoom &in",       "Ctrl+=",
                          lambda: self.viewer.set_zoom(self.viewer.zoom * 1.25))
-        self._add_action(view_menu, "Zoom &out",      "Ctrl+-",
+        self._add_action(view_menu, "zoom-out", "Zoom &out",      "Ctrl+-",
                          lambda: self.viewer.set_zoom(self.viewer.zoom / 1.25))
         view_menu.addSeparator()
         self._show_objects_act = QAction("Show all &objects", self)
@@ -201,8 +232,10 @@ class MainWindow(QMainWindow):
         self._show_legend_act.setChecked(True)
         self._show_legend_act.toggled.connect(self.viewer.set_legend_visible)
         view_menu.addAction(self._show_legend_act)
-        self._add_action(view_menu, "Edit legend &title…", None,
-                         self.viewer.edit_legend_title)
+        self._add_action(view_menu, "legend", "&Legend settings…", None,
+                         lambda: self.show_legend(legend.STANDARD))
+        self._add_action(view_menu, "edit-legend", "Risk contour st&yle…", None,
+                         self.viewer.edit_risk_style)
 
         # Grid and snapping: remembered between runs, and shared by every
         # document, as the user sets them up once for the way they work.
@@ -223,7 +256,7 @@ class MainWindow(QMainWindow):
         ]
         for act in self._snap_actions:
             view_menu.addAction(act)
-        self._add_action(view_menu, "Grid &spacing…", None, self.edit_grid_spacing)
+        self._add_action(view_menu, "grid-spacing", "Grid &spacing…", None, self.edit_grid_spacing)
         settings = QSettings("Vellum", "Vellum")
         spacing_mm = settings.value("gridSpacingMm", self.viewer.grid_spacing_mm, type=float)
         if spacing_mm > 0:
@@ -233,21 +266,21 @@ class MainWindow(QMainWindow):
             self.viewer.set_grid_spacing_world(spacing_world)
 
         # Tools
-        tools_menu = mb.addMenu("&Tools")
         for group, tools in TOOL_GROUPS:
-            sub = tools_menu.addMenu(group)
+            # The group takes the icon of its first tool.
+            sub = tools_menu.addMenu(icons.tool_icon(tools[0]), group)
             for tool in tools:
                 # The submenu already says what kind of tool it is.
-                act = QAction(TOOL_LABELS[tool].removeprefix("Add ").capitalize(), self)
+                act = QAction(icons.tool_icon(tool),
+                              TOOL_LABELS[tool].removeprefix("Add ").capitalize(), self)
                 act.setShortcut(QKeySequence(TOOL_SHORTCUTS[tool]))
                 act.triggered.connect(lambda checked, t=tool: self._set_tool(t))
                 sub.addAction(act)
 
         # Help
-        help_menu = mb.addMenu("&Help")
-        self._add_action(help_menu, "&Commands…", "F1", self.show_commands)
+        self._add_action(help_menu, "commands", "&Commands…", "F1", self.show_commands)
         help_menu.addSeparator()
-        self._add_action(help_menu, "&About", None, self.show_about)
+        self._add_action(help_menu, "about", "&About", None, self.show_about)
 
     def _toggle_action(self, label: str, shortcut: str, glyph: str, key: str,
                        slot, tip: str) -> QAction:
@@ -257,7 +290,8 @@ class MainWindow(QMainWindow):
         act.setCheckable(True)
         act.setShortcut(QKeySequence(shortcut))
         act.setToolTip(f"{tip}  ({shortcut})")
-        # The menus carry no icons anywhere else.
+        # In a menu the icon would take the tick's place and hide the state,
+        # so a toggle shows its tick there, like the other toggles.
         act.setIconVisibleInMenu(False)
         on = QSettings("Vellum", "Vellum").value(key, False, type=bool)
         act.setChecked(on)
@@ -271,8 +305,8 @@ class MainWindow(QMainWindow):
         act.toggled.connect(toggled)
         return act
 
-    def _add_action(self, menu, label: str, shortcut, slot):
-        act = QAction(label, self)
+    def _add_action(self, menu, glyph: str, label: str, shortcut, slot):
+        act = QAction(icons.action_icon(glyph), label, self)
         if shortcut:
             act.setShortcut(QKeySequence(shortcut))
         act.triggered.connect(lambda checked=False, s=slot: s())
@@ -346,7 +380,7 @@ class MainWindow(QMainWindow):
     def _update_recent_menu(self):
         self._recent_menu.clear()
         for path in self._recent_files:
-            act = QAction(path, self)
+            act = QAction(icons.action_icon("recent-file"), path, self)
             act.triggered.connect(lambda checked, p=path: self._open_recent(p))
             self._recent_menu.addAction(act)
         self._recent_menu.setEnabled(bool(self._recent_files))
@@ -400,6 +434,7 @@ class MainWindow(QMainWindow):
             self.viewer.close_tab(idx)
 
     def _on_tab_menu(self, idx: int, global_pos):
+        import subprocess
         path = self.viewer.tab_file_path(idx)
         on_disk = bool(path) and os.path.exists(path)
 
@@ -409,19 +444,19 @@ class MainWindow(QMainWindow):
             return lambda: (self.viewer.set_current_tab(idx), slot())
 
         menu = QMenu(self)
-        menu.addAction("Close", lambda: self._on_tab_close_requested(idx))
-        menu.addAction("Close all", lambda: self._close_tabs(range(self.viewer.tab_count)))
-        others = menu.addAction("Close others", lambda: self._close_tabs(
+        menu.addAction(icons.action_icon("close"), "Close", lambda: self._on_tab_close_requested(idx))
+        menu.addAction(icons.action_icon("close-all"), "Close all", lambda: self._close_tabs(range(self.viewer.tab_count)))
+        others = menu.addAction(icons.action_icon("close-others"), "Close others", lambda: self._close_tabs(
             i for i in range(self.viewer.tab_count) if i != idx))
         others.setEnabled(self.viewer.tab_count > 1)
         menu.addSeparator()
-        menu.addAction("Save", on_tab(self.save))
-        menu.addAction("Save as…", on_tab(self.save_as))
-        menu.addAction("Export data…", on_tab(self.show_export))
+        menu.addAction(icons.action_icon("save"), "Save", on_tab(self.save))
+        menu.addAction(icons.action_icon("save-as"), "Save as…", on_tab(self.save_as))
+        menu.addAction(icons.action_icon("export"), "Export data…", on_tab(self.show_export))
         menu.addSeparator()
-        menu.addAction("Show in Explorer", lambda: subprocess.Popen(
+        menu.addAction(icons.action_icon("reveal"), "Show in Explorer", lambda: subprocess.Popen(
             f'explorer /select,"{os.path.normpath(path)}"')).setEnabled(on_disk)
-        menu.addAction("Copy path", lambda: QApplication.clipboard().setText(
+        menu.addAction(icons.action_icon("copy"), "Copy path", lambda: QApplication.clipboard().setText(
             os.path.normpath(path))).setEnabled(bool(path))
         menu.exec(global_pos)
 
@@ -450,6 +485,10 @@ class MainWindow(QMainWindow):
         return reply == buttons.Discard
 
     def closeEvent(self, event):
+        # Closed before the first paint built the workspace: nothing is open.
+        if self._workspace is None:
+            event.accept()
+            return
         for idx in range(self.viewer.tab_count):
             if not self._resolve_unsaved(idx):
                 event.ignore()
@@ -586,11 +625,14 @@ class MainWindow(QMainWindow):
         self.viewer.delete_requested.connect(self._on_delete_selected)
 
         self.viewer.properties_requested.connect(self.show_properties)
+        self.viewer.legend_requested.connect(self.show_legend)
 
         panel = self.objects_panel
         panel.selection_changed.connect(self._on_panel_selection_changed)
         panel.activated.connect(self._on_object_activated)
         panel.context_menu_requested.connect(self._on_list_context_menu)
+        panel.visibility_toggled.connect(
+            lambda i: self.viewer.set_hidden([i], not self.viewer.objects[i].hidden))
         panel.del_obj_btn.clicked.connect(self._on_delete_selected)
         panel.clear_all_btn.clicked.connect(self._on_clear_all)
         panel.export_btn.clicked.connect(self.show_export)
@@ -618,14 +660,14 @@ class MainWindow(QMainWindow):
             act.setChecked(True)
         self.set_status(TOOL_HELP[tool])
 
-    @Slot(ScaleInfo)
+    @Slot(object)    # ScaleInfo: same PyObject signature, no import needed
     def _on_scale_set(self, si: ScaleInfo):
         text = f"1 px = {si.scale_factor:.6g} {si.unit}"
         self._status_scale.setText(f"Scale: {text}")
         self.set_status(f"Scale set: {text}")
         self._rebuild_objects_list()
 
-    @Slot(Point)
+    @Slot(object)    # Point
     def _on_origin_set(self, pt: Point):
         ox, oy = self.viewer._origin_world
         self._status_origin.setText(f"Origin: ({ox:.4g}, {oy:.4g})")
@@ -653,6 +695,7 @@ class MainWindow(QMainWindow):
         panel.select_indices(sorted(self.viewer._selection))
         self._refresh_action_state()
         self.properties_panel.sync()
+        self.legend_panel.sync()
         self._refresh_title()
 
     def _refresh_title(self):
@@ -700,30 +743,31 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         sel = sorted(self.viewer._selection)
         if len(sel) == 1:
-            menu.addAction("Properties", self.show_properties)
-            menu.addAction("Copy coordinates", lambda: self.viewer._copy_coordinates(sel[0]))
+            menu.addAction(icons.action_icon("properties"), "Properties", self.show_properties)
+            menu.addAction(icons.action_icon("copy-coordinates"), "Copy coordinates", lambda: self.viewer._copy_coordinates(sel[0]))
             menu.addSeparator()
         if sel:
             self.viewer.add_format_actions(menu, sel)
             menu.addSeparator()
             self.viewer.add_lock_actions(menu, sel)
+            self.viewer.add_legend_actions(menu, sel)
             objects = self.viewer.objects
             if any(not objects[i].hidden for i in sel):
-                menu.addAction("Hide", lambda: self.viewer.set_hidden(sel, True))
+                menu.addAction(icons.action_icon("hide"), "Hide", lambda: self.viewer.set_hidden(sel, True))
             if any(objects[i].hidden for i in sel):
-                menu.addAction("Show", lambda: self.viewer.set_hidden(sel, False))
+                menu.addAction(icons.action_icon("show"), "Show", lambda: self.viewer.set_hidden(sel, False))
             menu.addSeparator()
 
-        copy_a = menu.addAction("Copy", self.viewer.copy_selection)
-        paste_a = menu.addAction("Paste", lambda: self.viewer.paste())
-        dup_a = menu.addAction("Duplicate", lambda: self.viewer.duplicate_selection())
+        copy_a = menu.addAction(icons.action_icon("copy"), "Copy", self.viewer.copy_selection)
+        paste_a = menu.addAction(icons.action_icon("paste"), "Paste", lambda: self.viewer.paste())
+        dup_a = menu.addAction(icons.action_icon("duplicate"), "Duplicate", lambda: self.viewer.duplicate_selection())
         copy_a.setEnabled(bool(sel))
         paste_a.setEnabled(bool(self.viewer._clipboard))
         dup_a.setEnabled(bool(sel))
 
         if sel:
             menu.addSeparator()
-            menu.addAction("Delete", self._on_delete_selected)
+            menu.addAction(icons.action_icon("delete"), "Delete", self._on_delete_selected)
 
         menu.exec(global_pos)
 
@@ -753,6 +797,13 @@ class MainWindow(QMainWindow):
 
     def show_properties(self):
         self.sidebar.show_page("properties")
+
+    def show_legend(self, key: str):
+        """Show the Legend panel at legend `key`'s settings (core.legend)."""
+        if self.viewer.current_tab_index < 0:
+            return
+        self.sidebar.show_page("legend")
+        self.legend_panel.focus(key)
 
     def show_search(self):
         if self.viewer.current_tab_index < 0:
@@ -818,26 +869,27 @@ class MainWindow(QMainWindow):
         removable = bool(rows) and len(rows) < count
 
         menu = QMenu(self)
-        menu.addAction(f"Cut {what}", lambda: self._cut_pages(rows)).setEnabled(removable)
-        menu.addAction(f"Copy {what}", lambda: self._copy_pages(rows)).setEnabled(bool(rows))
-        paste = menu.addAction("Paste after", lambda: self._paste_pages(rows))
+        menu.addAction(icons.action_icon("cut"), f"Cut {what}", lambda: self._cut_pages(rows)).setEnabled(removable)
+        menu.addAction(icons.action_icon("copy"), f"Copy {what}", lambda: self._copy_pages(rows)).setEnabled(bool(rows))
+        paste = menu.addAction(icons.action_icon("paste"), "Paste after", lambda: self._paste_pages(rows))
         paste.setEnabled(bool(self._page_clipboard))
-        menu.addAction(f"Delete {what}…", lambda: self._delete_pages(rows)).setEnabled(removable)
+        menu.addAction(icons.action_icon("delete"), f"Delete {what}…", lambda: self._delete_pages(rows)).setEnabled(removable)
         menu.addSeparator()
-        insert = menu.addMenu("Insert after")
-        insert.addAction("Blank page", lambda: self._insert_blank_page(rows))
-        insert.addAction("Pages from file…", lambda: self._insert_pages_from_file(rows))
+        insert = menu.addMenu(icons.action_icon("insert-page"), "Insert after")
+        insert.addAction(icons.action_icon("blank-page"), "Blank page", lambda: self._insert_blank_page(rows))
+        insert.addAction(icons.action_icon("from-file"), "Pages from file…", lambda: self._insert_pages_from_file(rows))
         menu.addSeparator()
-        menu.addAction(f"Extract {what} to new tab",
+        menu.addAction(icons.action_icon("extract"), f"Extract {what} to new tab",
                        lambda: self._extract_pages(rows)).setEnabled(bool(rows))
-        menu.addAction(f"Export {what}…", lambda: self._export_pages(rows)).setEnabled(bool(rows))
+        menu.addAction(icons.action_icon("export"), f"Export {what}…", lambda: self._export_pages(rows)).setEnabled(bool(rows))
         menu.addSeparator()
-        menu.addAction("Rename page label…",
+        menu.addAction(icons.action_icon("rename"), "Rename page label…",
                        lambda: self._rename_page_label(rows[0])).setEnabled(len(rows) == 1)
-        menu.addAction("Reset page numbering", self._reset_page_numbering)
+        menu.addAction(icons.action_icon("reset"), "Reset page numbering", self._reset_page_numbering)
         menu.exec(global_pos)
 
     def _on_pages_dropped(self, rows: list, gap: int):
+        from ..core import pages
         order = pages.moved_order(self.viewer.pdf_page_count, rows, gap)
         if order == list(range(len(order))):
             return
@@ -849,6 +901,9 @@ class MainWindow(QMainWindow):
         """Pages `rows` of the active document, with their markups written
         in as annotations, as a PDF of their own. Also returns any warnings
         from writing the markups."""
+        import fitz  # PyMuPDF
+        from ..core import page_labels
+        from ..core.pdf_export import export_pdf_bytes
         v = self.viewer
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -886,6 +941,7 @@ class MainWindow(QMainWindow):
             self.set_status(f"Cut {n} page{'s' if n != 1 else ''}")
 
     def _paste_pages(self, rows: list):
+        import fitz  # PyMuPDF
         if not self._page_clipboard:
             return
         self._insert_document(fitz.open("pdf", self._page_clipboard), rows, "Pasted")
@@ -920,6 +976,7 @@ class MainWindow(QMainWindow):
 
     def _insert_blank_page(self, rows: list):
         """A blank page the size of the page it follows."""
+        import fitz  # PyMuPDF
         doc = self.viewer.current_document()
         ref = doc[rows[-1] if rows else len(doc) - 1].rect
         src = fitz.open()
@@ -927,6 +984,8 @@ class MainWindow(QMainWindow):
         self._insert_document(src, rows, "Inserted")
 
     def _insert_pages_from_file(self, rows: list):
+        import fitz  # PyMuPDF
+        from ..core import pages
         path, _ = QFileDialog.getOpenFileName(
             self, "Insert pages from", self._last_open_dir,
             "Images & PDF (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.pdf);;All Files (*)",
@@ -957,6 +1016,7 @@ class MainWindow(QMainWindow):
         return f"{base} pages {first}-{last} (part)"
 
     def _extract_pages(self, rows: list):
+        import fitz  # PyMuPDF
         try:
             data, warnings = self._pages_pdf(rows)
         except Exception as e:
@@ -1024,6 +1084,8 @@ class MainWindow(QMainWindow):
 
     def new_document(self):
         """Ask for a page size, then open a blank page of it in a new tab."""
+        from ..core import pages
+        from .new_page import NewPageDialog
         name = f"Untitled {self._untitled_count + 1}"
         dlg = NewPageDialog(name, self)
         if dlg.exec() != NewPageDialog.DialogCode.Accepted:
@@ -1088,6 +1150,7 @@ class MainWindow(QMainWindow):
         """Write the active document with its markups as native PDF
         annotations to `path`, which Bluebeam, Acrobat and other editors can
         edit. True on success."""
+        from ..core.pdf_export import export_pdf
         # Writing runs on the UI thread, so everything that could start a
         # second save or change the objects mid-write is disabled meanwhile.
         self._set_inputs_enabled(False)
@@ -1123,6 +1186,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def show_export(self):
+        from ..core import data_export
+        from .dialogs import ExportDialog
         v = self.viewer
         labels = v.page_labels()
         page = v.current_page
@@ -1162,6 +1227,7 @@ class MainWindow(QMainWindow):
         """Installed fonts plus the bundled Inter, under the family name the
         canvas draws labels with. Built once: reading the font registry is
         not free."""
+        from ..core.fonts import FontResolver
         if getattr(self, "_fonts", None) is None:
             self._fonts = FontResolver()
             for path in FONTS_DIR.glob("*.ttf"):
@@ -1181,6 +1247,8 @@ class MainWindow(QMainWindow):
         self.set_status("View copied to clipboard")
 
     def edit_grid_spacing(self):
+        from ..core.snap import MM_PER_INCH
+        from .dialogs import GridSpacingDialog
         settings = QSettings("Vellum", "Vellum")
         v = self.viewer
         if v.grid_spacing_world is not None:
@@ -1206,6 +1274,7 @@ class MainWindow(QMainWindow):
 
     def show_commands(self):
         """Every command and its shortcut, in one non-modal window."""
+        from .commands import CommandsDialog
         if self._commands_dialog is None:
             self._commands_dialog = CommandsDialog(self.menuBar(), self)
         self._commands_dialog.show()
@@ -1224,7 +1293,8 @@ class MainWindow(QMainWindow):
             "• Pan and zoom · middle-click or scroll · Zoom rectangle (Z)<br>"
             "• Set origin and scale (by distance or coordinates)<br>"
             "• Add labelled points, lines, angles, polygons, polylines, ellipses, text<br>"
-            "• Draw polyline / point risk contours with merged same-label levels<br>"
+            "• Draw polyline / point contours with merged same-label levels<br>"
+            "• Draw polyline / point risk contours, summed into iso-risk lines per decade<br>"
             "• On-canvas legend (editable title) · toggle labels · per-object colours<br>"
             "• Annotations persist on canvas with labels<br>"
             "• Select, move, cut, copy and paste objects in pan / zoom mode<br>"

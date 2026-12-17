@@ -2,8 +2,8 @@
 #
 # Directory-bundle build for Vellum.
 # App imports: PySide6 (QtCore/QtGui/QtWidgets/QtSvg), PyMuPDF (fitz), and
-# Shapely (risk-contour geometry; pulls in numpy + the GEOS native libs).
-# Stdlib only otherwise. PyInstaller's built-in PySide6/pymupdf/numpy hooks and
+# Shapely (risk-contour geometry; pulls in numpy + the GEOS native libs) and
+# contourpy (summed risk contour lines; needs numpy only). Stdlib otherwise. PyInstaller's built-in PySide6/pymupdf/numpy hooks and
 # the contributed hook-shapely (bundles geos_c.dll from shapely.libs) handle
 # the data files and native libraries automatically.
 #
@@ -65,6 +65,10 @@ EXCLUDED_OTHER = [
     'matplotlib.backends.backend_webagg_core', 'matplotlib.backends.backend_nbagg',
     'matplotlib.backends.backend_macosx',
     'pytest', 'unittest', 'test', 'tests',
+    # Unused by Vellum (only PyMuPDF's optional apply_pages, which it never
+    # calls). Bundling it adds PyInstaller's multiprocessing runtime hook,
+    # which imports the package on every launch: about 60 ms of startup.
+    'multiprocessing',
 ]
 
 # Qt plugin folders to drop. Keep: platforms (windowing), styles (Fusion look),

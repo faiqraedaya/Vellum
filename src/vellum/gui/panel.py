@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Callable, List
 
-from PySide6.QtCore import QPoint, QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSortFilterProxyModel, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QIcon, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QFrame, QHeaderView, QLineEdit,
-    QListWidgetItem, QStackedWidget, QTableView, QToolButton, QWidget,
+    QListWidgetItem, QStackedWidget, QStyle, QStyleOptionViewItem, QTableView,
+    QToolButton, QWidget,
 )
 
 from ..core.models import DiagramObject
@@ -128,6 +129,7 @@ class ObjectsPanel(QWidget):
     selection_changed = Signal()
     activated = Signal(int)                  # object index double-clicked
     context_menu_requested = Signal(QPoint)  # global position
+    visibility_toggled = Signal(int)         # object index whose eye was clicked
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -177,6 +179,8 @@ class ObjectsPanel(QWidget):
             lambda index: self.activated.emit(self.proxy.mapToSource(index).row()))
         self.table.selectionModel().selectionChanged.connect(
             lambda *_: self.selection_changed.emit())
+        # A click on a row's eye shows or hides the object; see eventFilter.
+        self.table.viewport().installEventFilter(self)
 
         header = self.table.horizontalHeader()
         header.setHighlightSections(False)
@@ -231,6 +235,7 @@ class ObjectsPanel(QWidget):
         self.table.selectionModel().blockSignals(True)
         self.model.removeRows(0, self.model.rowCount())
         hidden_icon = icons.action_icon("hidden")
+        shown_icon = icons.action_icon("show")
         locked_icon = icons.action_icon("locked")
         grey = QBrush(QColor(T.ink_hex(T.INK_DISABLED)))
         for i, obj in enumerate(objects):
@@ -258,6 +263,10 @@ class ObjectsPanel(QWidget):
                 row[_ORDER].setIcon(hidden_icon)
                 for item in row:
                     item.setToolTip(f"{item.text()}\nHidden")
+                row[_ORDER].setToolTip(f"{row[_ORDER].text()}\nHidden. Click the eye to show it.")
+            else:
+                row[_ORDER].setIcon(shown_icon)
+                row[_ORDER].setToolTip(f"{row[_ORDER].text()}\nClick the eye to hide it.")
             row[_TYPE].setIcon(kind_icon)
             if obj.locked:
                 row[_NAME].setIcon(locked_icon)
@@ -280,6 +289,37 @@ class ObjectsPanel(QWidget):
             item = self.model.item(r, column)
             keyed.setdefault(item.text() or _BLANK, tuple(item.data(_SORT_ROLE)))
         return sorted(keyed, key=keyed.get)
+
+    # -- visibility ------------------------------------------------------
+
+    def _eye_at(self, pos: QPoint) -> int:
+        """The object index whose eye (the # column's icon) is at viewport
+        position `pos`, or -1."""
+        index = self.table.indexAt(pos)
+        if not index.isValid() or index.column() != _ORDER:
+            return -1
+        opt = QStyleOptionViewItem()
+        self.table.initViewItemOption(opt)
+        opt.rect = self.table.visualRect(index)
+        self.table.itemDelegateForIndex(index).initStyleOption(opt, index)
+        icon_rect = self.table.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemDecoration, opt, self.table)
+        if not icon_rect.contains(pos):
+            return -1
+        return self.proxy.mapToSource(index).row()
+
+    def eventFilter(self, watched, event) -> bool:
+        # The eye is a toggle, not part of the row: a click on it neither
+        # selects the row nor, as the second click of a pair, opens it.
+        if (watched is self.table.viewport()
+                and event.type() in (QEvent.Type.MouseButtonPress,
+                                     QEvent.Type.MouseButtonDblClick)
+                and event.button() == Qt.MouseButton.LeftButton):
+            idx = self._eye_at(event.position().toPoint())
+            if idx >= 0:
+                self.visibility_toggled.emit(idx)
+                return True
+        return super().eventFilter(watched, event)
 
     # -- selection -------------------------------------------------------
 

@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import math
+from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal
@@ -12,8 +13,11 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QSpinBox, QTableWidgetItem, QWidget,
 )
 
-from ..core import data_export
-from ..core.models import DiagramObject, MEASURABLE_KINDS
+from ..core import data_export, legend, risk
+from ..core.measure import format_sig
+from ..core.models import (
+    MEASURABLE_KINDS, POINT_CONTOUR_KINDS, POLYLINE_CONTOUR_KINDS, DiagramObject,
+)
 from ..core.snap import MM_PER_INCH
 from . import layout as ly
 from .theme import Tokens as T, restyle
@@ -196,29 +200,47 @@ def _ends_combo(value: str) -> QComboBox:
 
 
 class MarkupOptions:
-    """The settings a markup has beyond its colour and line: whether a shape
-    is a measurement, its opacity, fill, arrowheads and arc angles. Adds the
-    rows that apply to `kind` to `form`; `values()` returns the same keys as
-    the DiagramObject fields they set."""
+    """The settings a markup has beyond its colour and line: whether its name
+    and measurement are shown, whether it is listed in the page's legend, its
+    opacity, fill, arrowheads and arc angles.
+    Adds the rows that apply to `kind` to `form`; `values()` returns the same
+    keys as the DiagramObject fields they set."""
 
     def __init__(self, kind: str, form, obj: Optional[DiagramObject] = None,
                  color: str = "", with_angles: bool = False):
         o = obj if obj is not None else DiagramObject(kind=kind)
         self._kind = kind
-        self._measured = self._opacity = None
+        self._show_label = self._measured = self._opacity = self._in_legend = None
         self._fill_check = self._fill_btn = self._fill_opacity = None
         self._start = self._end = None
         self._a1 = self._a2 = None
 
-        if kind in MEASURABLE_KINDS:
-            self._measured = QCheckBox("Label it with its measurement")
-            self._measured.setChecked(o.measured)
-            self._measured.setToolTip("Off: a plain markup with no measurement")
-            form.addRow(ly.field_label("Measurement"), self._measured)
+        if kind in MEASURABLE_KINDS or o.is_contour:
+            row = ly.hbox()
+            self._show_label = QCheckBox("Show label")
+            self._show_label.setChecked(o.show_label)
+            self._show_label.setToolTip("Draw the name on the drawing")
+            row.addWidget(self._show_label)
+            if kind in MEASURABLE_KINDS:
+                self._measured = QCheckBox("Show measurement")
+                self._measured.setChecked(o.measured)
+                self._measured.setToolTip("Off: a plain markup with no measurement")
+                row.addSpacing(T.SPACING_GROUP)
+                row.addWidget(self._measured)
+            row.addStretch()
+            form.addRow(ly.field_label("Label"), row)
 
-        if kind != "point":
+        if kind in legend.SWATCH:
+            self._in_legend = QCheckBox("Show in legend")
+            self._in_legend.setChecked(o.in_legend)
+            self._in_legend.setToolTip(
+                "List the name in the page's legend, next to a swatch in this colour. "
+                "Objects with the same name share one entry.")
+            form.addRow(ly.field_label("Legend"), self._in_legend)
+
+        if kind != "point" and not o.is_contour:
             self._opacity = _percent_spin(o.opacity)
-            self._opacity.setToolTip("How opaque the picture is" if kind == "image"
+            self._opacity.setToolTip("How opaque the picture and its border are" if kind == "image"
                                      else "How opaque the line is")
             form.addRow(ly.field_label("Opacity"), _color_row(self._opacity))
 
@@ -275,7 +297,7 @@ class MarkupOptions:
 
     def connect(self, slot) -> None:
         """Call `slot` (no arguments) whenever one of these settings changes."""
-        for check in (self._measured, self._fill_check):
+        for check in (self._show_label, self._measured, self._in_legend, self._fill_check):
             if check is not None:
                 check.toggled.connect(lambda *_: slot())
         for spin in (self._opacity, self._fill_opacity, self._a1, self._a2):
@@ -289,8 +311,12 @@ class MarkupOptions:
 
     def values(self) -> dict:
         out = {}
+        if self._show_label is not None:
+            out["show_label"] = self._show_label.isChecked()
         if self._measured is not None:
             out["measured"] = self._measured.isChecked()
+        if self._in_legend is not None:
+            out["in_legend"] = self._in_legend.isChecked()
         if self._opacity is not None:
             out["opacity"] = self._opacity.value() / 100.0
         if self._fill_check is not None:
@@ -503,26 +529,278 @@ class ContourLevelsDialog(QDialog):
         return self.name_edit.text().strip(), self._levels.levels()
 
 
-class LegendTitleDialog(QDialog):
-    """Edit the on-canvas legend title."""
+def _scientific(value: float) -> str:
+    """`value` in E notation with exactly the digits Python's repr keeps, e.g.
+    1E-04 or 3.7E-05, so opening and closing an editor never rounds it."""
+    if not math.isfinite(value):
+        return repr(value)
+    text = format(Decimal(repr(value)).normalize(), "E")
+    mantissa, exponent = text.split("E")
+    return f"{mantissa}E{int(exponent):+03d}"
 
-    def __init__(self, title="Legend", parent=None):
+
+class RiskLevelsTable(QWidget):
+    """Editor for a risk contour's criteria: a table of (distance, risk per
+    year) rows, capped at MAX_CONTOUR_LEVELS. A risk is typed as a number,
+    e.g. 1E-04; one that is not a number reads back as NaN, which
+    risk.levels_error reports."""
+
+    levels_changed = Signal()
+
+    def __init__(self, unit="px", levels=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Legend title")
-        self.setMinimumWidth(T.MIN_DIALOG_W)
+        self._unit = unit
+        v = ly.vbox(self)
 
-        self.edit = QLineEdit(title)
-        self.edit.setMinimumHeight(T.CONTROL_HEIGHT)
-        self.edit.selectAll()
+        self._table = ly.results_table(
+            self._headers(False),
+            empty_text="No criteria",
+            editable=True,
+        )
+        header = self._table.horizontalHeader()
+        # As in ContourLevelsTable: the distance holds the width its spin box
+        # needs, and the risk takes the rest.
+        header.setStretchLastSection(True)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(0, _DISTANCE_COLUMN_W)
+        self._table.verticalHeader().setDefaultSectionSize(T.CONTROL_HEIGHT + 8)
+        self._table.itemChanged.connect(lambda *_: self.levels_changed.emit())
+        ly.align_headers(self._table, numeric_columns=(0, 1))
+        v.addWidget(self._table, 1)
+
+        row = ly.hbox()
+        self._add_btn = ly.button("Add criterion", on_click=lambda: self.add_row())
+        self._rem_btn = ly.button("Remove last", on_click=self.remove_last)
+        row.addWidget(self._add_btn)
+        row.addWidget(self._rem_btn)
+        row.addStretch()
+        v.addLayout(row)
+
+        self._limit_note = ly.caption("")
+        self._limit_note.setVisible(False)
+        v.addWidget(self._limit_note)
+
+        if levels:
+            for lv in levels[:MAX_CONTOUR_LEVELS]:
+                self.add_row(lv.get("distance", 0.0), lv.get("risk"))
+        else:
+            self.add_row()
+        self._sync_controls()
+
+    def _headers(self, spread: bool) -> list:
+        if spread:
+            return [f"Reach ({self._unit})", "Frequency for the whole line (/yr)"]
+        return [f"Distance ({self._unit})", "Risk (/yr)"]
+
+    def set_spread(self, spread: bool) -> None:
+        """Title the columns for spread rows (reach, frequency for the whole
+        line) or for criteria (distance, risk)."""
+        self._table.setHorizontalHeaderLabels(self._headers(spread))
+        ly.align_headers(self._table, numeric_columns=(0, 1))
+
+    def _sync_controls(self):
+        n = self._table.rowCount()
+        at_limit = n >= MAX_CONTOUR_LEVELS
+        self._add_btn.setEnabled(not at_limit)
+        self._rem_btn.setEnabled(n > 1)
+        self._limit_note.setText(
+            f"Maximum of {MAX_CONTOUR_LEVELS} criteria" if at_limit else "")
+        self._limit_note.setVisible(at_limit)
+
+    def add_row(self, distance=0.0, risk_per_yr=None):
+        n = self._table.rowCount()
+        if n >= MAX_CONTOUR_LEVELS:
+            return
+        self._table.insertRow(n)
+        spin = QDoubleSpinBox()
+        spin.setRange(0.0, 1e12)
+        spin.setDecimals(4)
+        spin.setValue(float(distance))
+        spin.setSuffix(f" {self._unit}")
+        spin.setToolTip(f"Distance from the source (spread: reach of the release), "
+                        f"in {self._unit}")
+        spin.setKeyboardTracking(False)
+        spin.valueChanged.connect(lambda *_: self.levels_changed.emit())
+        spin.setMinimumHeight(T.CONTROL_HEIGHT)
+        self._table.setCellWidget(n, 0, spin)
+        text = "" if risk_per_yr is None else _scientific(float(risk_per_yr))
+        self._table.setItem(n, 1, ly.table_item(text, numeric=True))
+        self._sync_controls()
+        self.levels_changed.emit()
+
+    def remove_last(self):
+        if self._table.rowCount() > 1:
+            self._table.removeRow(self._table.rowCount() - 1)
+            self._sync_controls()
+            self.levels_changed.emit()
+
+    def levels(self) -> list:
+        out = []
+        for r in range(self._table.rowCount()):
+            spin = self._table.cellWidget(r, 0)
+            item = self._table.item(r, 1)
+            try:
+                risk_per_yr = float(item.text().strip()) if item else math.nan
+            except ValueError:
+                risk_per_yr = math.nan
+            out.append({"distance": spin.value() if spin else 0.0, "risk": risk_per_yr})
+        return out
+
+
+def risk_levels_status(levels, spread: bool = False) -> Tuple[str, str]:
+    """(message, status kind) for a risk contour's rows: what makes them
+    unusable, else a note on unusual ones, else nothing."""
+    error = risk.levels_error(levels, spread)
+    if error:
+        return error, "error"
+    return risk.levels_warning(levels, spread) or "", "warning"
+
+
+class SpreadOption(QWidget):
+    """The "Spread risk along the line" box of a polyline risk contour, and
+    the line's length, shown while it is ticked so it can be checked against
+    the route's own length."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, checked: bool, length: float, unit: str, parent=None):
+        super().__init__(parent)
+        self._unit = unit
+        v = ly.vbox(self, margin=0)
+        self.check = QCheckBox("Spread risk along the line")
+        self.check.setChecked(checked)
+        self.check.setToolTip(
+            "Each row is a release case, equally likely anywhere on the line: its "
+            "frequency for the whole line is shared out along it")
+        self.check.toggled.connect(self._on_toggled)
+        v.addWidget(self.check)
+        self._length = ly.caption("")
+        v.addWidget(self._length)
+        self.set_length(length)
+        self._length.setVisible(checked)
+
+    def set_length(self, length: float) -> None:
+        self._length.setText(f"Line length: {format_sig(length)} {self._unit}")
+
+    def is_checked(self) -> bool:
+        return self.check.isChecked()
+
+    def _on_toggled(self, on: bool) -> None:
+        self._length.setVisible(on)
+        self.toggled.emit(on)
+
+
+class RiskLevelsDialog(QDialog):
+    """Name + risk criteria editor shown after a risk contour's geometry is
+    placed. The accept button stays off until the criteria are usable."""
+
+    def __init__(self, kind_label="Risk contour", unit="px", name="",
+                 line_length: Optional[float] = None, parent=None):
+        """`line_length` (world units) offers the spread option, for a
+        polyline; None for a point."""
+        super().__init__(parent)
+        self.setWindowTitle(f"{kind_label} criteria")
+        self.setMinimumWidth(_DISTANCE_COLUMN_W + _REFERENCE_COLUMN_W * 2
+                             + 2 * T.MARGIN_WINDOW + 24)
 
         layout = ly.window_layout(self)
         form = ly.form()
-        form.addRow(ly.field_label("Legend title"), self.edit)
+        self.name_edit = QLineEdit(name)
+        self.name_edit.setMinimumHeight(T.CONTROL_HEIGHT)
+        form.addRow(ly.field_label("Name"), self.name_edit)
         layout.addLayout(form)
-        layout.addWidget(_button_box("Rename legend", self))
 
-    def title(self) -> str:
-        return self.edit.text().strip()
+        section = ly.vbox()
+        section.addWidget(ly.heading("Criteria"))
+        self._spread = None
+        if line_length is not None:
+            self._spread = SpreadOption(False, line_length, unit)
+            section.addWidget(self._spread)
+        self._levels = RiskLevelsTable(unit)
+        section.addWidget(self._levels, 1)
+        layout.addLayout(section, 1)
+
+        self._status = ly.status_label()
+        layout.addWidget(self._status)
+        self._buttons = _button_box("Create risk contour", self)
+        layout.addWidget(self._buttons)
+        self._levels.levels_changed.connect(self._check)
+        if self._spread is not None:
+            self._spread.toggled.connect(self._levels.set_spread)
+            self._spread.toggled.connect(self._check)
+        self._check()
+
+    def spread(self) -> bool:
+        return self._spread is not None and self._spread.is_checked()
+
+    def _check(self):
+        message, kind = risk_levels_status(self._levels.levels(), self.spread())
+        ly.set_status(self._status, message, kind)
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(kind != "error")
+
+    def values(self) -> Tuple[str, list]:
+        return self.name_edit.text().strip(), self._levels.levels()
+
+
+class RiskStyleDialog(QDialog):
+    """Set how a document's summed risk contour lines are drawn: their
+    stroke width, and the colour of each decade (core.risk.decade_color)."""
+
+    def __init__(self, width: float, colors, default_colors, parent=None):
+        """`colors` are the decade colours now, `default_colors` those that
+        Reset colours restores; both run from RAMP_TOP_EXPONENT down."""
+        super().__init__(parent)
+        self.setWindowTitle("Risk contour style")
+        self.setMinimumWidth(T.MIN_DIALOG_W)
+        self._defaults = tuple(default_colors)
+
+        self.spin = QDoubleSpinBox()
+        # Down to a hairline for a dense report figure; up to the levels
+        # table's own maximum.
+        self.spin.setRange(0.25, 30.0)
+        self.spin.setSingleStep(0.25)
+        self.spin.setDecimals(2)
+        self.spin.setSuffix(" px")
+        self.spin.setValue(width)
+        self.spin.setToolTip("Stroke width of every risk contour line in this document, "
+                             "in pixels of the page image")
+
+        layout = ly.window_layout(self)
+        form = ly.form()
+        form.addRow(ly.field_label("Line width"), ly.value_field(self.spin))
+        layout.addLayout(form)
+
+        section = ly.vbox()
+        section.addWidget(ly.heading("Colours"))
+        colours = ly.form()
+        self._buttons = []
+        last = len(colors) - 1
+        for i, color in enumerate(colors):
+            label = risk.decade_label(risk.RAMP_TOP_EXPONENT - i)
+            # The ends of the ramp also colour every decade beyond them.
+            if i == 0:
+                label += " and above"
+            elif i == last:
+                label += " and below"
+            btn = ColorButton(color)
+            self._buttons.append(btn)
+            colours.addRow(ly.field_label(label), _color_row(btn))
+        section.addLayout(colours)
+        section.addLayout(ly.action_row(ly.button(
+            "Reset colours", on_click=self._reset,
+            tooltip="Back to the colours Vellum starts with")))
+        layout.addLayout(section)
+        layout.addWidget(_button_box("Apply style", self))
+
+    def _reset(self):
+        for btn, color in zip(self._buttons, self._defaults):
+            btn.set_color(color)
+
+    def width(self) -> float:
+        return self.spin.value()
+
+    def colors(self) -> tuple:
+        return tuple(btn.color_name() for btn in self._buttons)
 
 
 class GridSpacingDialog(QDialog):
@@ -799,8 +1077,8 @@ def parse_xy_csv(text: str) -> List[Tuple[float, float]]:
 
 class ObjectPropertiesForm(QWidget):
     """The editable properties of a placed object other than a text box or
-    callout: name, colour, line, markup options (none for a contour), its
-    vertices in world coordinates, and a contour's levels.
+    callout: name, colour, line, markup options (only the label for a
+    contour), its vertices in world coordinates, and a contour's levels.
 
     Emits `changed` after each finished edit (a typed value once Enter is
     pressed or focus leaves, a pick at once); `values()` then holds it.
@@ -843,8 +1121,14 @@ class ObjectPropertiesForm(QWidget):
         form.addRow(ly.field_label("Name"), self.name_edit)
         self._color_btn = None
         self._line = None
+        self._border = None
         self._options = None
-        if not self._is_contour and kind != "image":
+        if not self._is_contour:
+            if kind == "image":
+                self._border = QCheckBox("Draw a border round the picture")
+                self._border.setChecked(obj.border)
+                self._border.toggled.connect(lambda *_: self.changed.emit())
+                form.addRow(ly.field_label("Border"), self._border)
             self._color_btn = ColorButton(
                 obj.color or _KIND_DEFAULT_COLOR.get(kind, T.MARK_POINT))
             self._color_btn.color_changed.connect(lambda *_: self.changed.emit())
@@ -853,10 +1137,17 @@ class ObjectPropertiesForm(QWidget):
                 self._line = LineStyleControls(obj.line_width, obj.line_style)
                 self._line.changed.connect(self.changed.emit)
                 form.addRow(ly.field_label("Line"), self._line)
+            if self._border is not None:
+                # The colour and line only apply to a border, so they are
+                # disabled rather than left live and silently ignored.
+                for w in (self._color_btn, self._line):
+                    w.setEnabled(obj.border)
+                    self._border.toggled.connect(w.setEnabled)
             self._options = MarkupOptions(kind, form, obj, color=self._color_btn.color_name(),
                                           with_angles=True)
-        elif kind == "image":
-            # A picture has no colour or line of its own, only its opacity.
+        else:
+            # A contour's colour and line are set per level, leaving only
+            # its label here.
             self._options = MarkupOptions(kind, form, obj)
         if self._options is not None:
             self._options.connect(self.changed.emit)
@@ -864,7 +1155,7 @@ class ObjectPropertiesForm(QWidget):
 
         self._levels = None
         self._table = None
-        if kind in ("point", "point_contour"):
+        if kind in ("point", *POINT_CONTOUR_KINDS):
             wx, wy = world_pts[0] if world_pts else (0.0, 0.0)
             self._wx = QDoubleSpinBox()
             self._wx.setRange(-1e12, 1e12); self._wx.setDecimals(6); self._wx.setValue(wx)
@@ -895,7 +1186,7 @@ class ObjectPropertiesForm(QWidget):
             self._table.itemChanged.connect(self._on_geometry_edited)
             section.addWidget(self._table, 1)
 
-            if kind in ("polygon", "polyline", "polyline_contour"):
+            if kind in ("polygon", "polyline", *POLYLINE_CONTOUR_KINDS):
                 btn_row = ly.hbox()
                 self._add_btn = ly.button(
                     "Add vertex", on_click=self._add_row,
@@ -918,11 +1209,21 @@ class ObjectPropertiesForm(QWidget):
                 self._sync_vertex_controls()
             layout.addLayout(section, 1)
 
+        self._is_risk = obj.is_risk_contour
+        self._spread = None
         if self._is_contour:
             section = ly.vbox()
-            section.addWidget(ly.heading("Levels"))
-            self._levels = ContourLevelsTable(unit, obj.levels)
+            section.addWidget(ly.heading("Criteria" if self._is_risk else "Levels"))
+            if kind == "polyline_risk_contour":
+                self._spread = SpreadOption(obj.spread, risk.line_length(world_pts), unit)
+                section.addWidget(self._spread)
+            self._levels = (RiskLevelsTable(unit, obj.levels) if self._is_risk
+                            else ContourLevelsTable(unit, obj.levels))
             self._levels.levels_changed.connect(self._on_levels_changed)
+            if self._spread is not None:
+                self._levels.set_spread(obj.spread)
+                self._spread.toggled.connect(self._levels.set_spread)
+                self._spread.toggled.connect(self._on_levels_changed)
             section.addWidget(self._levels, 1)
             layout.addLayout(section, 1)
 
@@ -946,6 +1247,12 @@ class ObjectPropertiesForm(QWidget):
 
     def _on_geometry_edited(self, *_):
         self._geometry_edited = True
+        if self._spread is not None:
+            try:
+                self._spread.set_length(risk.line_length(
+                    [(float(x), float(y)) for x, y in self._rows()]))
+            except ValueError:
+                pass        # a cell being typed; values() reports it
         self.changed.emit()
 
     def _on_levels_changed(self):
@@ -953,12 +1260,16 @@ class ObjectPropertiesForm(QWidget):
         self.changed.emit()
 
     def _check_order(self):
+        if self._is_risk:
+            ly.set_status(self._status, *risk_levels_status(
+                self._levels.levels(), self._spread is not None and self._spread.is_checked()))
+            return
         ly.set_status(self._status,
                       levels_order_warning(self._levels.levels()) or "",
                       "warning")
 
     def _min_vertices(self) -> int:
-        return 2 if self._kind in ("polyline", "polyline_contour") else 3
+        return 2 if self._kind in ("polyline", *POLYLINE_CONTOUR_KINDS) else 3
 
     def _sync_vertex_controls(self):
         """Say why removing is unavailable rather than letting it fail quietly."""
@@ -1028,11 +1339,19 @@ class ObjectPropertiesForm(QWidget):
         out = {"name": self.name_edit.text()}
         if self._is_contour:
             out["levels"] = self._levels.levels()
+            if self._spread is not None:
+                out["spread"] = self._spread.is_checked()
+            if self._is_risk:
+                error = risk.levels_error(out["levels"], out.get("spread", False))
+                if error:
+                    raise ValueError(error)
         if self._color_btn is not None:
             out["color"] = self._color_btn.color_name()
         if self._line is not None:
             out["line_width"] = self._line.width()
             out["line_style"] = self._line.style()
+        if self._border is not None:
+            out["border"] = self._border.isChecked()
         if self._options is not None:
             out.update(self._options.values())
         if self._geometry_edited:

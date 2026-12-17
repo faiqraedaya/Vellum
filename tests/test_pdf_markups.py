@@ -6,12 +6,14 @@ user space has y up from the page's bottom-left (8.3.2.3), and an image
 pixel at `dpi` is 72/dpi points (the page is drawn at dpi/72 px per point).
 """
 import base64
+import json
 
 import fitz
 import pytest
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 from PySide6.QtGui import QColor, QImage
 
+from vellum.core import pdf_import
 from vellum.core.fonts import FontResolver
 from vellum.core.models import DiagramObject, Point, ScaleInfo
 from vellum.core.pdf_export import ExportStyle, PageMarkup, export_pdf
@@ -62,8 +64,11 @@ def _objects() -> list:
                       points=[[900, 650], [1150, 750], [700, 800], [880, 700]],
                       text="Callout", font_family="Helvetica", font_size=10,
                       font_color="#dc2626", line_ends=["OpenArrow"]),
-        DiagramObject(kind="image", name="I1", line_width=0.0,
+        DiagramObject(kind="image", name="I1", line_width=0.0, border=False,
                       points=[[1000, 100], [1200, 200]], image=_png_b64(40, 20)),
+        DiagramObject(kind="image", name="I2", color="#0055aa", line_width=4.0,
+                      line_style="dashed", border=True,
+                      points=[[1000, 300], [1200, 400]], image=_png_b64(40, 20)),
     ]
 
 
@@ -107,7 +112,7 @@ def _assert_same(a: DiagramObject, b: DiagramObject):
         assert q == pytest.approx(p, abs=TOL_PX), a.kind
     assert b.line_width == pytest.approx(a.line_width, abs=1e-3), a.kind
     assert b.opacity == pytest.approx(a.opacity, abs=1e-3), a.kind
-    if a.kind != "image":
+    if a.kind != "image" or a.border:
         assert b.color.lower() == a.color.lower(), a.kind
     if a.kind in ("arrow", "callout"):
         assert b.line_ends == a.line_ends
@@ -123,6 +128,8 @@ def _assert_same(a: DiagramObject, b: DiagramObject):
         assert b.fill_opacity == pytest.approx(a.fill_opacity, abs=1e-3)
     if a.kind == "image":
         assert QImage.fromData(base64.b64decode(b.image)).size().toTuple() == (40, 20)
+        assert b.border == a.border
+        assert b.line_style == a.line_style
 
 
 @pytest.mark.parametrize("setup", ["plain", "rotated", "cropped"])
@@ -135,6 +142,17 @@ def test_round_trip_with_vellum_data(tmp_path, setup):
     for a, b in zip(objects, back):
         _assert_same(a, b)
     assert not list(doc[0].annots()), "imported markups are taken out of the page"
+
+
+def test_version_2_images_have_no_border(tmp_path):
+    """Before format 3 an image held border = True but drew none, so it
+    reopens without one."""
+    doc = _export(tmp_path, "plain", [_objects()[-1]])
+    annot = next(doc[0].annots())
+    data = pdf_import._private(doc, annot.xref)
+    data["version"] = 2
+    doc.xref_set_key(annot.xref, PRIVATE_KEY, fitz.get_pdf_str(json.dumps(data)))
+    assert import_markups(doc, DPI)[0].objects[0].border is False
 
 
 @pytest.mark.parametrize("setup", ["plain", "rotated", "cropped"])
